@@ -5,16 +5,22 @@ import logging
 import os
 import re
 import uuid
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 import aiofiles
 import aiohttp
+from curl_cffi.requests import AsyncSession
 from handlers.dl.adult_gate import check_adult_access, is_adult_media
+from handlers.dl.aria2 import download_aria2
 from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
-from handlers.dl.proc import DEVNULL, PIPE, resolve_aria2, spawn_process
-from handlers.dl.progress import TransferStats, edit_status, render_progress_text
-from handlers.dl.utils import AdultContentNotAllowed, FileSizeLimitExceeded, check_media_size_limit, sanitize_filename
-from handlers.dl.ytdlp import ytdlp_download
+from handlers.dl.progress import TransferStats
+from handlers.dl.utils import (
+    AdultContentNotAllowed,
+    FileSizeLimitExceeded,
+    check_media_size_limit,
+    host_from_url,
+    sanitize_filename,
+)
 from utils.http import get_http_session
 
 try:
@@ -26,13 +32,32 @@ log = logging.getLogger(__name__)
 
 COOKIES_PATH = os.path.abspath(os.path.join(BASE_DIR, "..", "..", "data", "cookies.txt"))
 DEBUG_TWITTER = True
+_COOKIE_SIGNATURE = None
 _COOKIE_MAP_CACHE = None
 _COOKIE_HEADER_CACHE = None
+_X_ARIA2_THRESHOLD = int(os.getenv("X_ARIA2_THRESHOLD", str(32 * 1024 * 1024)))
+_X_HOSTS = frozenset({
+    "x.com",
+    "www.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+    "t.co",
+    "www.t.co",
+    "fxtwitter.com",
+    "www.fxtwitter.com",
+    "vxtwitter.com",
+    "www.vxtwitter.com",
+    "fixupx.com",
+    "www.fixupx.com",
+    "fixvx.com",
+    "www.fixvx.com",
+})
 AUTH_TOKEN = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 API_HOSTNAME = "x.com"
 API_BASE = f"https://{API_HOSTNAME}/i/api/graphql/"
 API_ENDPOINT = API_BASE + "2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId"
-STATUS_RE = re.compile(r"https?://(?:fx|vx|fixup)?(?:twitter|x)\.com/[^/]+/status/(\d+)", re.I)
+STATUS_RE = re.compile(r"https?://(?:www\.|mobile\.)?(?:fx|vx|fixup|fixv)?(?:twitter|x)\.com/[^/]+/status/(\d+)", re.I)
 SHORT_RE = re.compile(r"https?://t\.co/\w+", re.I)
 RES_RE = re.compile(r"(\d+)x(\d+)")
 
@@ -42,17 +67,9 @@ def _dbg(msg: str, *args):
         log.warning("XDBG | " + msg, *args)
 
 
-def _clip(text: str, limit: int = 300) -> str:
-    text = str(text or "").replace("\n", "\\n").replace("\r", "\\r")
-    return text if len(text) <= limit else text[:limit] + "...<cut>"
-
 
 def is_x_url(url: str) -> bool:
-    text = (url or "").strip()
-    if not text:
-        return False
-    host = (urlparse(text).hostname or "").lower()
-    return host in ("x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com", "t.co", "www.t.co")
+    return host_from_url(url) in _X_HOSTS
 
 
 async def _safe_edit_status(bot, chat_id, status_msg_id, text: str):
@@ -81,21 +98,32 @@ def _cookie_domain_ok(domain: str) -> bool:
     return any(d == x or d.endswith(x) for x in X_COOKIE_DOMAINS)
 
 
+def _cookie_source_signature(path: str) -> tuple[float, int]:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime, st.st_size)
+    except OSError:
+        return (0.0, 0)
+
+
 def _load_cookies(path: str) -> tuple[dict, str]:
-    global _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE
-    if _COOKIE_MAP_CACHE is not None and _COOKIE_HEADER_CACHE is not None:
+    global _COOKIE_SIGNATURE, _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE
+    sig = _cookie_source_signature(path)
+    if _COOKIE_MAP_CACHE is not None and _COOKIE_HEADER_CACHE is not None and _COOKIE_SIGNATURE == sig:
         return _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE
 
     cookies = {}
     if not path or not os.path.exists(path):
-        _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE = {}, ""
+        _COOKIE_SIGNATURE, _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE = sig, {}, ""
         return _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE
 
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             for raw in f:
                 line = raw.strip()
-                if not line or line.startswith("#"):
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif not line or line.startswith("#"):
                     continue
 
                 parts = line.split("\t")
@@ -133,20 +161,28 @@ def _load_cookies(path: str) -> tuple[dict, str]:
             bool(cookies.get("auth_token")),
         )
 
-        _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE = cookies, header
+        _COOKIE_SIGNATURE, _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE = sig, cookies, header
         return _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE
 
     except Exception as e:
         _dbg("cookie load failed | path=%s err=%r", path, e)
-        _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE = {}, ""
+        _COOKIE_SIGNATURE, _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE = sig, {}, ""
         return _COOKIE_MAP_CACHE, _COOKIE_HEADER_CACHE
 
 
 async def _resolve_short_url(url: str) -> str:
     session = await get_http_session()
-    async with session.get(url, timeout=aiohttp.ClientTimeout(total=20), allow_redirects=True) as resp:
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=10), allow_redirects=True) as resp:
+            final = str(resp.url)
+            _dbg("short resolve | from=%s to=%s status=%s", url, final, resp.status)
+            return final
+    except Exception as e:
+        _dbg("short resolve aiohttp failed, trying curl_cffi | url=%s err=%r", url, e)
+    async with AsyncSession(impersonate="chrome131", timeout=10) as cs:
+        resp = await cs.get(url, allow_redirects=True)
         final = str(resp.url)
-        _dbg("short resolve | from=%s to=%s status=%s", url, final, resp.status)
+        _dbg("short resolve curl_cffi | from=%s to=%s status=%s", url, final, resp.status_code)
         return final
 
 
@@ -213,29 +249,159 @@ def _build_api_query(tweet_id: str) -> str:
     })
 
 
-async def _get_tweet_result(tweet_id: str) -> dict:
-    headers = _build_api_headers()
-    if not headers:
-        raise RuntimeError("invalid X auth cookies")
-    req_url = API_ENDPOINT + "?" + _build_api_query(tweet_id)
-    session = await get_http_session()
-    _dbg("api fetch start | tweet_id=%s", tweet_id)
-    async with session.get(req_url, headers=headers, timeout=aiohttp.ClientTimeout(total=30), allow_redirects=True) as resp:
-        text = await resp.text()
-        _dbg("api fetch done | status=%s body_len=%s", resp.status, len(text))
-        if resp.status != 200:
-            raise RuntimeError(f"invalid response code: HTTP {resp.status}")
-    data = json.loads(text)
+class _TweetUnavailableError(RuntimeError):
+    pass
+
+
+def _parse_graphql_result(data: dict) -> dict:
     result = ((data.get("data") or {}).get("tweetResult") or {}).get("result")
     if not result:
-        raise RuntimeError("tweet unavailable")
-    if result.get("__typename") == "TweetUnavailable":
-        raise RuntimeError("tweet unavailable")
+        raise _TweetUnavailableError("tweet unavailable")
+    if result.get("__typename") in ("TweetUnavailable", "TweetTombstone"):
+        raise _TweetUnavailableError("tweet unavailable")
     if result.get("tweet") and isinstance(result["tweet"], dict):
         result = result["tweet"]
     if not (result.get("legacy") or {}):
-        raise RuntimeError("tweet data not found")
+        raise _TweetUnavailableError("tweet data not found")
     return result
+
+
+def _fxtwitter_to_result(payload: dict, tweet_id: str) -> dict:
+    if not isinstance(payload, dict) or payload.get("code") != 200 or not isinstance(payload.get("tweet"), dict):
+        msg = payload.get("message") if isinstance(payload, dict) else ""
+        raise RuntimeError(msg or "fxtwitter tweet unavailable")
+    t = payload["tweet"]
+    media_obj = t.get("media") or {}
+    raw_media = media_obj.get("all") or []
+    if not raw_media:
+        raw_media = list(media_obj.get("photos") or []) + list(media_obj.get("videos") or [])
+    media_entities = []
+    for m in raw_media:
+        if not isinstance(m, dict):
+            continue
+        mtype = str(m.get("type") or "").strip().lower()
+        if mtype == "photo":
+            u = str(m.get("url") or "").strip()
+            if u:
+                media_entities.append({
+                    "type": "photo",
+                    "media_url_https": u,
+                    "original_info": {"width": int(m.get("width") or 0), "height": int(m.get("height") or 0)},
+                })
+        elif mtype in ("video", "gif", "animated_gif"):
+            variants = []
+            for f in m.get("formats") or []:
+                if isinstance(f, dict) and str(f.get("container") or "").lower() == "mp4" and f.get("url"):
+                    variants.append({
+                        "content_type": "video/mp4",
+                        "url": str(f["url"]).strip(),
+                        "bitrate": int(f.get("bitrate") or 0),
+                    })
+            if not variants and m.get("url"):
+                variants.append({"content_type": "video/mp4", "url": str(m["url"]).strip(), "bitrate": 0})
+            if variants:
+                media_entities.append({
+                    "type": "animated_gif" if mtype in ("gif", "animated_gif") else "video",
+                    "video_info": {
+                        "duration_millis": int(float(m.get("duration") or 0) * 1000),
+                        "variants": variants,
+                    },
+                })
+    author = t.get("author") or {}
+    verified = bool((author.get("verification") or {}).get("verified"))
+    return {
+        "rest_id": str(t.get("id") or tweet_id),
+        "views": {"count": t.get("views")} if t.get("views") is not None else {},
+        "core": {
+            "user_results": {
+                "result": {
+                    "is_blue_verified": verified,
+                    "legacy": {
+                        "screen_name": str(author.get("screen_name") or ""),
+                        "name": str(author.get("name") or ""),
+                        "verified": verified,
+                        "created_at": str(author.get("joined") or ""),
+                        "followers_count": author.get("followers"),
+                        "friends_count": author.get("following"),
+                        "statuses_count": author.get("media_count"),
+                        "favourites_count": author.get("likes"),
+                        "description": str(author.get("description") or ""),
+                    },
+                }
+            }
+        },
+        "legacy": {
+            "id_str": str(t.get("id") or tweet_id),
+            "full_text": str(t.get("text") or (t.get("raw_text") or {}).get("text") or ""),
+            "created_at": str(t.get("created_at") or ""),
+            "favorite_count": t.get("likes"),
+            "retweet_count": t.get("retweets"),
+            "reply_count": t.get("replies"),
+            "quote_count": t.get("quotes"),
+            "bookmark_count": t.get("bookmarks"),
+            "lang": str(t.get("lang") or ""),
+            "is_quote_status": bool(t.get("quote")),
+            "possibly_sensitive": bool(t.get("possibly_sensitive")),
+            "extended_entities": {"media": media_entities},
+        },
+    }
+
+
+async def _get_tweet_result(tweet_id: str) -> dict:
+    errors = []
+    headers = _build_api_headers()
+    if headers:
+        req_url = API_ENDPOINT + "?" + _build_api_query(tweet_id)
+        session = await get_http_session()
+        _dbg("api fetch start | tweet_id=%s", tweet_id)
+        skip_curl_graphql = False
+        try:
+            async with session.get(req_url, headers=headers, timeout=aiohttp.ClientTimeout(total=12), allow_redirects=True) as resp:
+                text = await resp.text()
+                _dbg("api fetch done | status=%s body_len=%s", resp.status, len(text))
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+            return _parse_graphql_result(json.loads(text))
+        except _TweetUnavailableError as e:
+            errors.append(f"graphql_aiohttp={e}")
+            skip_curl_graphql = True
+            _dbg("graphql unavailable, trying fxtwitter | tweet_id=%s err=%r", tweet_id, e)
+        except Exception as e:
+            errors.append(f"graphql_aiohttp={e}")
+            _dbg("graphql aiohttp failed, trying curl_cffi | tweet_id=%s err=%r", tweet_id, e)
+        if not skip_curl_graphql:
+            try:
+                async with AsyncSession(impersonate="chrome131", timeout=12) as cs:
+                    resp = await cs.get(req_url, headers=headers, allow_redirects=True)
+                    _dbg("api curl_cffi done | status=%s body_len=%s", resp.status_code, len(resp.text or ""))
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+                    return _parse_graphql_result(resp.json())
+            except Exception as e:
+                errors.append(f"graphql_curl={e}")
+                _dbg("graphql curl_cffi failed, trying fxtwitter | tweet_id=%s err=%r", tweet_id, e)
+    else:
+        errors.append("cookies=missing")
+
+    fx_url = f"https://api.fxtwitter.com/i/status/{tweet_id}"
+    session = await get_http_session()
+    try:
+        async with session.get(fx_url, timeout=aiohttp.ClientTimeout(total=12), allow_redirects=True) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            payload = await resp.json()
+        return _fxtwitter_to_result(payload, tweet_id)
+    except Exception as e:
+        errors.append(f"fx_aiohttp={e}")
+    try:
+        async with AsyncSession(impersonate="chrome131", timeout=12) as cs:
+            resp = await cs.get(fx_url, allow_redirects=True)
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            return _fxtwitter_to_result(resp.json(), tweet_id)
+    except Exception as e:
+        errors.append(f"fx_curl={e}")
+    raise RuntimeError(f"X scraper failed ({'; '.join(errors)})")
 
 
 async def _get_tweet_api(tweet_id: str) -> dict:
@@ -247,12 +413,12 @@ async def _get_tweet_api(tweet_id: str) -> dict:
 
 
 def _pick_media_entities(tweet: dict) -> list:
-    entities = tweet.get("entities") or {}
     extended = tweet.get("extended_entities") or {}
-    if entities.get("media"):
-        return entities["media"]
+    entities = tweet.get("entities") or {}
     if extended.get("media"):
         return extended["media"]
+    if entities.get("media"):
+        return entities["media"]
     return []
 
 
@@ -328,26 +494,23 @@ def _parse_tweet_media(tweet: dict) -> dict:
     return {"items": items, "caption": caption, "title": title, "sensitive": sensitive}
 
 
-async def _safe_edit_progress(bot, chat_id, status_msg_id, title: str, downloaded: int, total: int = 0, speed_bps: float = 0.0, eta_seconds: float | None = None):
-    if not status_msg_id:
-        return
-    text = render_progress_text(title, downloaded=downloaded, total=total, speed_bps=speed_bps, eta_seconds=eta_seconds)
-    await edit_status(bot, chat_id, status_msg_id, text, label="X")
-
 
 async def _probe_total_bytes(session, url: str, headers: dict | None = None) -> int:
-    total = 0
+    head_ok = False
     try:
-        async with session.head(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20), allow_redirects=True) as resp:
+        async with session.head(url, headers=headers, timeout=aiohttp.ClientTimeout(total=5), allow_redirects=True) as resp:
+            head_ok = resp.status < 400
             total = int(resp.headers.get("Content-Length", 0) or 0)
+            if total > 0:
+                return total
     except Exception:
-        total = 0
-    if total > 0:
-        return total
+        return 0
+    if not head_ok:
+        return 0
     try:
         h = dict(headers or {})
         h["Range"] = "bytes=0-0"
-        async with session.get(url, headers=h, timeout=aiohttp.ClientTimeout(total=20), allow_redirects=True) as resp:
+        async with session.get(url, headers=h, timeout=aiohttp.ClientTimeout(total=5), allow_redirects=True) as resp:
             m = re.search(r"/(\d+)$", resp.headers.get("Content-Range", ""))
             if m:
                 return int(m.group(1))
@@ -356,79 +519,72 @@ async def _probe_total_bytes(session, url: str, headers: dict | None = None) -> 
     return 0
 
 
-async def _aria2c_download_with_progress(session, media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None, timeout: float = 600.0):
-    aria2 = resolve_aria2()
-    if not aria2:
-        raise RuntimeError("aria2c not found in PATH")
-    total = await _probe_total_bytes(session, media_url, headers=headers)
-    if total:
-        check_media_size_limit(total, "X media")
-    out_dir = os.path.dirname(out_path) or "."
-    out_name = os.path.basename(out_path)
-    cmd = [
-        aria2, "--dir", out_dir, "--out", out_name, "--file-allocation=none", "--allow-overwrite=true",
-        "--auto-file-renaming=false", "--continue=true", "--max-connection-per-server=16", "--split=16",
-        "--min-split-size=1M", "--summary-interval=0", "--download-result=hide", "--console-log-level=warn",
-    ]
-    for k, v in (headers or {}).items():
-        if v:
-            cmd.extend(["--header", f"{k}: {v}"])
-    cmd.extend(["--", media_url])
-    log.info("X aria2c start | url=%s out=%s", media_url, out_path)
-    log.debug("X aria2c cmd | %s", " ".join(cmd))
-    proc = await spawn_process(*cmd, stdout=DEVNULL, stderr=PIPE)
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    stats = TransferStats(total)
-    while proc.returncode is None:
-        if timeout and (loop.time() - started) > timeout:
-            proc.kill()
-            await proc.wait()
-            raise RuntimeError(f"aria2c timeout after {timeout}s")
-        await asyncio.sleep(0.7)
-        if not os.path.exists(out_path):
-            continue
+def _remove_quiet(path: str | None) -> None:
+    if not path:
+        return
+    for p in (path, path + ".aria2"):
         try:
-            downloaded = os.path.getsize(out_path)
-        except Exception:
-            continue
-        if downloaded <= 0:
-            continue
-        if downloaded > MAX_TG_SIZE:
-            proc.kill()
-            await proc.wait()
-            raise FileSizeLimitExceeded("X media exceeds 2GB limit. Download canceled.")
-        stats.sample(downloaded)
-        await stats.emit(bot=bot, chat_id=chat_id, status_msg_id=status_msg_id, title=title_text, kind="X download", label=os.path.basename(out_path), log_interval=2.5, edit_interval=3.0)
-    _, stderr = await proc.communicate()
-    stderr_text = stderr.decode(errors="ignore").strip() if stderr else ""
-    if stderr_text:
-        log.debug("X aria2c stderr | %s", stderr_text)
-    if proc.returncode != 0:
-        raise RuntimeError(stderr_text or f"aria2c exited with code {proc.returncode}")
-    stats.log_done("X download", label=os.path.basename(out_path))
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
 
 
 async def _aiohttp_download_with_progress(session, media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None):
-    async with session.get(media_url, headers=headers, timeout=aiohttp.ClientTimeout(total=600), allow_redirects=True) as r:
-        if r.status >= 400:
-            raise RuntimeError(f"Download failed: HTTP {r.status}")
-        total = int(r.headers.get("Content-Length", 0) or 0)
-        downloaded = 0
-        stats = TransferStats(total)
-        if total:
-            check_media_size_limit(total, "X media")
-        async with aiofiles.open(out_path, "wb") as f:
-            async for chunk in r.content.iter_chunked(512 * 1024):
-                if not chunk:
-                    continue
-                await f.write(chunk)
-                downloaded += len(chunk)
-                if downloaded > MAX_TG_SIZE:
-                    raise FileSizeLimitExceeded("X media exceeds 2GB limit. Download canceled.")
-                stats.sample(downloaded)
-                await stats.emit(bot=bot, chat_id=chat_id, status_msg_id=status_msg_id, title=title_text, kind="X download", label=os.path.basename(out_path), log_interval=2.5, edit_interval=3.0)
-        stats.log_done("X download", label=os.path.basename(out_path))
+    try:
+        async with session.get(media_url, headers=headers, timeout=aiohttp.ClientTimeout(total=600), allow_redirects=True) as r:
+            if r.status >= 400:
+                raise RuntimeError(f"Download failed: HTTP {r.status}")
+            total = int(r.headers.get("Content-Length", 0) or 0)
+            downloaded = 0
+            stats = TransferStats(total)
+            if total:
+                check_media_size_limit(total, "X media")
+            async with aiofiles.open(out_path, "wb") as f:
+                async for chunk in r.content.iter_chunked(512 * 1024):
+                    if not chunk:
+                        continue
+                    await f.write(chunk)
+                    downloaded += len(chunk)
+                    if downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("X media exceeds 2GB limit. Download canceled.")
+                    stats.sample(downloaded)
+                    await stats.emit(bot=bot, chat_id=chat_id, status_msg_id=status_msg_id, title=title_text, kind="X download", label=os.path.basename(out_path), log_interval=2.5, edit_interval=3.0)
+            if downloaded <= 0:
+                raise RuntimeError("Downloaded X media is empty")
+            stats.log_done("X download", label=os.path.basename(out_path))
+    except Exception:
+        _remove_quiet(out_path)
+        raise
+
+
+async def _curl_download_with_progress(media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None):
+    try:
+        async with AsyncSession(impersonate="chrome131", timeout=600) as cs:
+            async with cs.stream("GET", media_url, headers=headers, allow_redirects=True) as r:
+                if r.status_code >= 400:
+                    raise RuntimeError(f"Download failed: HTTP {r.status_code}")
+                total = int(r.headers.get("Content-Length", 0) or 0)
+                downloaded = 0
+                stats = TransferStats(total)
+                if total:
+                    check_media_size_limit(total, "X media")
+                async with aiofiles.open(out_path, "wb") as f:
+                    async for chunk in r.aiter_content(chunk_size=512 * 1024):
+                        if not chunk:
+                            continue
+                        await f.write(chunk)
+                        downloaded += len(chunk)
+                        if downloaded > MAX_TG_SIZE:
+                            raise FileSizeLimitExceeded("X media exceeds 2GB limit. Download canceled.")
+                        stats.sample(downloaded)
+                        await stats.emit(bot=bot, chat_id=chat_id, status_msg_id=status_msg_id, title=title_text, kind="X download", label=os.path.basename(out_path), log_interval=2.5, edit_interval=3.0)
+                if downloaded <= 0:
+                    raise RuntimeError("Downloaded X media is empty")
+                stats.log_done("X download", label=os.path.basename(out_path))
+    except Exception:
+        _remove_quiet(out_path)
+        raise
 
 
 async def _download_one_media(session, item: dict, bot, chat_id, status_msg_id, idx: int, total: int) -> dict:
@@ -442,37 +598,78 @@ async def _download_one_media(session, item: dict, bot, chat_id, status_msg_id, 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "Referer": "https://x.com/"}
     title_text = f"Downloading {'X Video' if media_type == 'video' else 'X Media'}... ({idx}/{total})"
     try:
-        await _aria2c_download_with_progress(session, media_url, out_path, bot, chat_id, status_msg_id, title_text, headers=headers)
-    except FileSizeLimitExceeded:
-        if os.path.exists(out_path):
+        if media_type == "photo":
             try:
-                os.remove(out_path)
-            except Exception:
-                pass
+                await _aiohttp_download_with_progress(session, media_url, out_path, bot, chat_id, status_msg_id, title_text, headers=headers)
+            except FileSizeLimitExceeded:
+                raise
+            except Exception as e:
+                log.warning("X photo aiohttp failed, trying curl_cffi | idx=%s url=%s err=%r", idx, media_url, e)
+                await _curl_download_with_progress(media_url, out_path, bot, chat_id, status_msg_id, title_text, headers=headers)
+        else:
+            known_size = await _probe_total_bytes(session, media_url, headers=headers)
+            if known_size:
+                check_media_size_limit(known_size, "X media")
+            used_aria2 = False
+            if known_size == 0 or known_size >= _X_ARIA2_THRESHOLD:
+                used_aria2 = await download_aria2(
+                    media_url,
+                    out_path,
+                    headers=headers,
+                    total_size=known_size,
+                    kind="X download",
+                    label=os.path.basename(out_path),
+                    title=title_text,
+                    bot=bot,
+                    chat_id=chat_id,
+                    status_msg_id=status_msg_id,
+                    log_interval=2.5,
+                    edit_interval=3.0,
+                    timeout=600.0,
+                )
+            if not used_aria2:
+                try:
+                    await _aiohttp_download_with_progress(session, media_url, out_path, bot, chat_id, status_msg_id, title_text, headers=headers)
+                except FileSizeLimitExceeded:
+                    raise
+                except Exception as e:
+                    log.warning("X aiohttp failed, trying curl_cffi | idx=%s url=%s err=%r", idx, media_url, e)
+                    await _curl_download_with_progress(media_url, out_path, bot, chat_id, status_msg_id, title_text, headers=headers)
+    except asyncio.CancelledError:
+        _remove_quiet(out_path)
         raise
-    except Exception as e:
-        log.warning("X aria2c failed, fallback aiohttp | idx=%s url=%s err=%r", idx, media_url, e)
-        if os.path.exists(out_path):
-            try:
-                os.remove(out_path)
-            except Exception:
-                pass
-        await _aiohttp_download_with_progress(session, media_url, out_path, bot, chat_id, status_msg_id, title_text, headers=headers)
     return {"type": media_type if media_type in {"video", "photo"} else "photo", "path": out_path, "url": media_url}
 
 
 async def _download_x_items(parsed: dict, bot, chat_id, status_msg_id) -> dict:
     items = parsed.get("items") or []
     title = (parsed.get("title") or "").strip() or _fallback_title(items)
+    os.makedirs(TMP_DIR, exist_ok=True)
     session = await get_http_session()
-    downloaded_items = []
     total = len(items)
-    for idx, item in enumerate(items, start=1):
-        downloaded = await _download_one_media(session, item, bot, chat_id, status_msg_id, idx, total)
-        downloaded_items.append(downloaded)
-    if len(downloaded_items) == 1:
-        return {"path": downloaded_items[0]["path"], "title": title}
-    return {"items": downloaded_items, "title": title}
+    if total == 1:
+        downloaded = await _download_one_media(session, items[0], bot, chat_id, status_msg_id, 1, 1)
+        return {"path": downloaded["path"], "title": title}
+    sem = asyncio.Semaphore(4)
+    downloaded_items: list[dict | None] = [None] * total
+
+    async def _run_one(idx: int, item: dict):
+        async with sem:
+            downloaded_items[idx] = await _download_one_media(session, item, bot, chat_id, status_msg_id, idx + 1, total)
+
+    tasks = [asyncio.create_task(_run_one(i, item)) for i, item in enumerate(items)]
+    try:
+        await asyncio.gather(*tasks)
+    except Exception:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for d in downloaded_items:
+            if isinstance(d, dict):
+                _remove_quiet(d.get("path"))
+        raise
+    return {"items": [d for d in downloaded_items if d], "title": title}
 
 
 async def twitter_scrape_download(raw_url: str, fmt_key: str, bot, chat_id, status_msg_id, format_id: str | None = None, has_audio: bool = False, metadata_ready: bool = False, user_id: int | None = None, chat_type: str = "", strict_adult: bool = False, prefetched: dict | None = None):
@@ -509,23 +706,16 @@ async def twitter_scrape_download(raw_url: str, fmt_key: str, bot, chat_id, stat
 
 
 async def twitter_download(raw_url: str, fmt_key: str, bot, chat_id, status_msg_id, format_id: str | None = None, has_audio: bool = False, metadata_ready: bool = False, user_id: int | None = None, chat_type: str = "", strict_adult: bool = False):
-    try:
-        return await twitter_scrape_download(
-            raw_url=raw_url,
-            fmt_key=fmt_key,
-            bot=bot,
-            chat_id=chat_id,
-            status_msg_id=status_msg_id,
-            format_id=format_id,
-            has_audio=has_audio,
-            metadata_ready=metadata_ready,
-            user_id=user_id,
-            chat_type=chat_type,
-            strict_adult=strict_adult,
-        )
-    except Exception as e:
-        if isinstance(e, (FileSizeLimitExceeded, AdultContentNotAllowed)):
-            raise
-        log.exception("X scraping failed, fallback to yt-dlp | url=%s err=%r", raw_url, e)
-        await _safe_edit_status(bot, chat_id, status_msg_id, "<b>X scraping failed</b>\n\n<i>Fallback to yt-dlp...</i>")
-        return await ytdlp_download(raw_url, fmt_key, bot, chat_id, status_msg_id, format_id=format_id, has_audio=has_audio)
+    return await twitter_scrape_download(
+        raw_url=raw_url,
+        fmt_key=fmt_key,
+        bot=bot,
+        chat_id=chat_id,
+        status_msg_id=status_msg_id,
+        format_id=format_id,
+        has_audio=has_audio,
+        metadata_ready=metadata_ready,
+        user_id=user_id,
+        chat_type=chat_type,
+        strict_adult=strict_adult,
+    )
