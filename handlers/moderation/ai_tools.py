@@ -1,5 +1,5 @@
-from __future__ import annotations
-
+from datetime import datetime, timedelta, timezone
+import aiohttp
 import html
 import inspect
 import json
@@ -485,106 +485,9 @@ async def execute_action(bot, *, chat, actor, action: str, args: dict, reply_use
     except Exception:
         pass
 
-    summary = ""
-    error = ""
-    ok = False
-    try:
-        if action == "mute_user":
-            if not await _bot_can(bot, chat_id, "can_restrict_members"):
-                raise RuntimeError("Bot lacks can_restrict_members permission.")
-            kwargs = {
-                "chat_id": chat_id,
-                "user_id": target_id,
-                "permissions": MUTED_PERMISSIONS,
-            }
-            if duration_sec > 0:
-                from datetime import datetime, timedelta, timezone
-                kwargs["until_date"] = datetime.now(timezone.utc) + timedelta(seconds=duration_sec)
-            await bot.restrict_chat_member(**kwargs)
-            summary = f"Muted {target_name} for {humanize_seconds(duration_sec)}"
-            ok = True
-
-        elif action == "unmute_user":
-            if not await _bot_can(bot, chat_id, "can_restrict_members"):
-                raise RuntimeError("Bot lacks can_restrict_members permission.")
-            await bot.restrict_chat_member(
-                chat_id=chat_id, user_id=target_id, permissions=UNMUTED_PERMISSIONS,
-            )
-            summary = f"Unmuted {target_name}"
-            ok = True
-
-        elif action == "ban_user":
-            if not await _bot_can(bot, chat_id, "can_restrict_members"):
-                raise RuntimeError("Bot lacks can_restrict_members permission.")
-            kwargs = {"chat_id": chat_id, "user_id": target_id, "revoke_messages": False}
-            if duration_sec > 0:
-                from datetime import datetime, timedelta, timezone
-                kwargs["until_date"] = datetime.now(timezone.utc) + timedelta(seconds=duration_sec)
-            await bot.ban_chat_member(**kwargs)
-            summary = f"Banned {target_name} ({humanize_seconds(duration_sec)})"
-            ok = True
-
-        elif action == "unban_user":
-            if not await _bot_can(bot, chat_id, "can_restrict_members"):
-                raise RuntimeError("Bot lacks can_restrict_members permission.")
-            await bot.unban_chat_member(chat_id=chat_id, user_id=target_id)
-            summary = f"Unbanned {target_name}"
-            ok = True
-
-        elif action == "kick_user":
-            if not await _bot_can(bot, chat_id, "can_restrict_members"):
-                raise RuntimeError("Bot lacks can_restrict_members permission.")
-            await bot.ban_chat_member(chat_id=chat_id, user_id=target_id, revoke_messages=False)
-            await bot.unban_chat_member(chat_id=chat_id, user_id=target_id, only_if_banned=True)
-            summary = f"Kicked {target_name}"
-            ok = True
-
-        elif action == "promote_user":
-            if not await _bot_can(bot, chat_id, "can_promote_members"):
-                raise RuntimeError("Bot lacks can_promote_members permission.")
-            title = (str(args.get("title") or "Admin").strip() or "Admin")[:16]
-            await bot.promote_chat_member(
-                chat_id=chat_id, user_id=target_id, **FULL_ADMIN_RIGHTS,
-            )
-            try:
-                await bot.set_chat_administrator_custom_title(
-                    chat_id=chat_id, user_id=target_id, custom_title=title,
-                )
-            except Exception as e:
-                log.debug("Custom title after promote failed | err=%r", e)
-            summary = f"Promoted {target_name} to admin ({title})"
-            ok = True
-
-        elif action == "demote_user":
-            if not await _bot_can(bot, chat_id, "can_promote_members"):
-                raise RuntimeError("Bot lacks can_promote_members permission.")
-            await bot.promote_chat_member(
-                chat_id=chat_id,
-                user_id=target_id,
-                **{k: False for k in FULL_ADMIN_RIGHTS},
-            )
-            summary = f"Demoted {target_name}"
-            ok = True
-
-        elif action == "tag_user":
-            if not await _bot_can(bot, chat_id, "can_change_info"):
-                raise RuntimeError("Bot lacks can_change_info permission.")
-            tag = (str(args.get("tag") or "").strip() or "Admin")[:16]
-            method = getattr(bot, "set_chat_member_tag", None)
-            if method is None:
-                raise RuntimeError("This python-telegram-bot build has no set_chat_member_tag.")
-            await method(chat_id=chat_id, user_id=target_id, tag=tag)
-            summary = f"Tagged {target_name} as {tag}"
-            ok = True
-
-        else:
-            raise RuntimeError(f"Unsupported action {action}")
-
-    except Exception as e:
-        error = str(e)
-        summary = f"Failed to {action.replace('_user', '')} {target_name}: {error}"
-        log.warning("Moderation tool failed | action=%s chat=%s target=%s err=%r", action, chat_id, target_id, e)
-
+    summary, error, ok = await _dispatch_moderation_action(
+        bot, chat_id, target_id, target_name, action, args, duration_sec
+    )
     _log_moderation_outcome(chat_id, actor, action, target_id, target_name, duration_sec, ok, error)
 
     await log_action(
@@ -610,6 +513,94 @@ async def execute_action(bot, *, chat, actor, action: str, args: dict, reply_use
         "target_name": target_name,
         "summary": summary,
     }
+
+
+async def _dispatch_moderation_action(
+    bot,
+    chat_id: int,
+    target_id: int,
+    target_name: str,
+    action: str,
+    args: dict,
+    duration_sec: int,
+) -> tuple[str, str, bool]:
+    try:
+        if action == "mute_user":
+            if not await _bot_can(bot, chat_id, "can_restrict_members"):
+                raise RuntimeError("Bot lacks can_restrict_members permission.")
+            kwargs = {"chat_id": chat_id, "user_id": target_id, "permissions": MUTED_PERMISSIONS}
+            if duration_sec > 0:
+                kwargs["until_date"] = datetime.now(timezone.utc) + timedelta(seconds=duration_sec)
+            await bot.restrict_chat_member(**kwargs)
+            return f"Muted {target_name} for {humanize_seconds(duration_sec)}", "", True
+
+        if action == "unmute_user":
+            if not await _bot_can(bot, chat_id, "can_restrict_members"):
+                raise RuntimeError("Bot lacks can_restrict_members permission.")
+            await bot.restrict_chat_member(chat_id=chat_id, user_id=target_id, permissions=UNMUTED_PERMISSIONS)
+            return f"Unmuted {target_name}", "", True
+
+        if action == "ban_user":
+            if not await _bot_can(bot, chat_id, "can_restrict_members"):
+                raise RuntimeError("Bot lacks can_restrict_members permission.")
+            kwargs = {"chat_id": chat_id, "user_id": target_id, "revoke_messages": False}
+            if duration_sec > 0:
+                kwargs["until_date"] = datetime.now(timezone.utc) + timedelta(seconds=duration_sec)
+            await bot.ban_chat_member(**kwargs)
+            return f"Banned {target_name} ({humanize_seconds(duration_sec)})", "", True
+
+        if action == "unban_user":
+            if not await _bot_can(bot, chat_id, "can_restrict_members"):
+                raise RuntimeError("Bot lacks can_restrict_members permission.")
+            await bot.unban_chat_member(chat_id=chat_id, user_id=target_id)
+            return f"Unbanned {target_name}", "", True
+
+        if action == "kick_user":
+            if not await _bot_can(bot, chat_id, "can_restrict_members"):
+                raise RuntimeError("Bot lacks can_restrict_members permission.")
+            await bot.ban_chat_member(chat_id=chat_id, user_id=target_id, revoke_messages=False)
+            await bot.unban_chat_member(chat_id=chat_id, user_id=target_id, only_if_banned=True)
+            return f"Kicked {target_name}", "", True
+
+        if action == "promote_user":
+            if not await _bot_can(bot, chat_id, "can_promote_members"):
+                raise RuntimeError("Bot lacks can_promote_members permission.")
+            title = (str(args.get("title") or "Admin").strip() or "Admin")[:16]
+            await bot.promote_chat_member(chat_id=chat_id, user_id=target_id, **FULL_ADMIN_RIGHTS)
+            try:
+                await bot.set_chat_administrator_custom_title(
+                    chat_id=chat_id, user_id=target_id, custom_title=title,
+                )
+            except Exception as e:
+                log.debug("Custom title after promote failed | err=%r", e)
+            return f"Promoted {target_name} to admin ({title})", "", True
+
+        if action == "demote_user":
+            if not await _bot_can(bot, chat_id, "can_promote_members"):
+                raise RuntimeError("Bot lacks can_promote_members permission.")
+            await bot.promote_chat_member(
+                chat_id=chat_id,
+                user_id=target_id,
+                **{k: False for k in FULL_ADMIN_RIGHTS},
+            )
+            return f"Demoted {target_name}", "", True
+
+        if action == "tag_user":
+            if not await _bot_can(bot, chat_id, "can_change_info"):
+                raise RuntimeError("Bot lacks can_change_info permission.")
+            tag = (str(args.get("tag") or "").strip() or "Admin")[:16]
+            method = getattr(bot, "set_chat_member_tag", None)
+            if method is None:
+                raise RuntimeError("This python-telegram-bot build has no set_chat_member_tag.")
+            await method(chat_id=chat_id, user_id=target_id, tag=tag)
+            return f"Tagged {target_name} as {tag}", "", True
+
+        raise RuntimeError(f"Unsupported action {action}")
+    except Exception as e:
+        error = str(e)
+        summary = f"Failed to {action.replace('_user', '')} {target_name}: {error}"
+        log.warning("Moderation tool failed | action=%s chat=%s target=%s err=%r", action, chat_id, target_id, e)
+        return summary, error, False
 
 async def can_use_moderation(update, context) -> bool:
     chat = getattr(update, "effective_chat", None)
@@ -652,8 +643,6 @@ async def call_shiteru_with_tools(
     payload: dict,
     timeout_sec: int,
 ) -> tuple[str, list[dict], dict]:
-    import aiohttp
-
     session = get_http_session()
     if inspect.isawaitable(session):
         session = await session
@@ -687,30 +676,19 @@ async def call_shiteru_with_tools(
         return content, raw_calls, usage
 
 
-async def run_moderation_loop(
-    *,
-    update,
-    context,
-    endpoint: str,
-    headers: dict,
-    model: str,
-    messages: list[dict],
-    temperature: float,
-    max_tokens: int,
-    timeout_sec: int,
-    prompt: str = "",
-    usage_collector: dict | None = None,
-) -> str:
+def _accumulate_usage(usage_collector: dict | None, usage: dict | None):
+    if usage_collector is None or not isinstance(usage, dict):
+        return
+    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        if usage.get(k):
+            usage_collector[k] = usage_collector.get(k, 0) + int(usage[k])
 
+
+def _build_moderation_context(update, messages: list[dict], prompt: str) -> tuple[list[dict], int | None, str | None]:
     msg = update.message or update.effective_message
-    chat = update.effective_chat
-    actor = update.effective_user
     reply_user_id = None
     contextual_messages = list(messages)
-
-    replied = None
-    if msg and getattr(msg, "reply_to_message", None):
-        replied = msg.reply_to_message.from_user
+    replied = msg.reply_to_message.from_user if msg and getattr(msg, "reply_to_message", None) else None
 
     hint = ""
     if replied is not None and getattr(replied, "is_bot", False):
@@ -728,19 +706,13 @@ async def run_moderation_loop(
             f"If the user named no other target, use target=\"{reply_user_id}\".]"
         )
 
-    notes = hint
     inferred = infer_moderation_action(prompt)
-    notes += MOD_INSTRUCTION
-    if inferred:
-        notes += f"[Detected action: {inferred}]\n"
+    notes = hint + MOD_INSTRUCTION + (f"[Detected action: {inferred}]\n" if inferred else "")
 
     if notes and contextual_messages and contextual_messages[-1].get("role") == "user":
         last_content = contextual_messages[-1]["content"]
         if isinstance(last_content, str):
-            contextual_messages[-1] = {
-                **contextual_messages[-1],
-                "content": f"{last_content}\n{notes}",
-            }
+            contextual_messages[-1] = {**contextual_messages[-1], "content": f"{last_content}\n{notes}"}
         elif isinstance(last_content, list):
             new_parts = []
             appended = False
@@ -752,10 +724,52 @@ async def run_moderation_loop(
                     new_parts.append(part)
             if not appended:
                 new_parts.append({"type": "text", "text": notes})
-            contextual_messages[-1] = {
-                **contextual_messages[-1],
-                "content": new_parts,
-            }
+            contextual_messages[-1] = {**contextual_messages[-1], "content": new_parts}
+
+    return contextual_messages, reply_user_id, inferred
+
+
+async def _execute_tool_calls(bot, chat, actor, tool_calls: list[dict], reply_user_id: int | None) -> list[dict]:
+    tool_messages: list[dict] = []
+    for call in tool_calls:
+        call_id = call.get("id") or "call_default"
+        fn = call.get("function") or {}
+        name = fn.get("name") or ""
+        raw_args = fn.get("arguments") or "{}"
+        try:
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+        except Exception:
+            parsed_args = {}
+
+        result = await execute_action(
+            bot, chat=chat, actor=actor, action=name, args=parsed_args, reply_user_id=reply_user_id,
+        )
+        tool_output = (
+            f"Action {name} SUCCESS: {result['summary']}"
+            if result.get("ok")
+            else f"Action {name} FAILED: {result.get('error') or result.get('summary')}"
+        )
+        tool_messages.append({"role": "tool", "tool_call_id": call_id, "content": tool_output})
+    return tool_messages
+
+
+async def run_moderation_loop(
+    *,
+    update,
+    context,
+    endpoint: str,
+    headers: dict,
+    model: str,
+    messages: list[dict],
+    temperature: float,
+    max_tokens: int,
+    timeout_sec: int,
+    prompt: str = "",
+    usage_collector: dict | None = None,
+) -> str:
+    chat = update.effective_chat
+    actor = update.effective_user
+    contextual_messages, reply_user_id, inferred = _build_moderation_context(update, messages, prompt)
 
     log.info(
         "Moderation tool request | model=%s chat_id=%s actor=%s inferred=%s prompt=%r",
@@ -776,26 +790,15 @@ async def run_moderation_loop(
         "stream": False,
     }
 
-    content, tool_calls, usage = await call_shiteru_with_tools(
-        endpoint, headers, payload, timeout_sec,
-    )
-    if usage_collector is not None and isinstance(usage, dict):
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            if usage.get(k):
-                usage_collector[k] = usage_collector.get(k, 0) + int(usage[k])
+    content, tool_calls, usage = await call_shiteru_with_tools(endpoint, headers, payload, timeout_sec)
+    _accumulate_usage(usage_collector, usage)
 
     if not tool_calls and inferred and is_explicit_moderation_request(prompt):
-        forced_payload = {
-            **payload,
-            "tool_choice": {"type": "function", "function": {"name": inferred}},
-        }
+        forced_payload = {**payload, "tool_choice": {"type": "function", "function": {"name": inferred}}}
         retry_content, retry_calls, retry_usage = await call_shiteru_with_tools(
             endpoint, headers, forced_payload, timeout_sec,
         )
-        if usage_collector is not None and isinstance(retry_usage, dict):
-            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                if retry_usage.get(k):
-                    usage_collector[k] = usage_collector.get(k, 0) + int(retry_usage[k])
+        _accumulate_usage(usage_collector, retry_usage)
         if retry_calls:
             content, tool_calls = retry_content, retry_calls
         else:
@@ -818,40 +821,8 @@ async def run_moderation_loop(
     )
 
     step_messages = list(contextual_messages)
-    step_messages.append({
-        "role": "assistant",
-        "content": content or None,
-        "tool_calls": tool_calls,
-    })
-
-    for call in tool_calls:
-        call_id = call.get("id") or "call_default"
-        fn = call.get("function") or {}
-        name = fn.get("name") or ""
-        raw_args = fn.get("arguments") or "{}"
-        try:
-            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-        except Exception:
-            parsed_args = {}
-
-        result = await execute_action(
-            context.bot,
-            chat=chat,
-            actor=actor,
-            action=name,
-            args=parsed_args,
-            reply_user_id=reply_user_id,
-        )
-        tool_output = (
-            f"Action {name} SUCCESS: {result['summary']}"
-            if result.get("ok")
-            else f"Action {name} FAILED: {result.get('error') or result.get('summary')}"
-        )
-        step_messages.append({
-            "role": "tool",
-            "tool_call_id": call_id,
-            "content": tool_output,
-        })
+    step_messages.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
+    step_messages.extend(await _execute_tool_calls(context.bot, chat, actor, tool_calls, reply_user_id))
 
     follow_payload = {
         "model": model,
@@ -860,12 +831,6 @@ async def run_moderation_loop(
         "max_completion_tokens": max_tokens,
         "stream": False,
     }
-    final_content, _, final_usage = await call_shiteru_with_tools(
-        endpoint, headers, follow_payload, timeout_sec,
-    )
-    if usage_collector is not None and isinstance(final_usage, dict):
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            if final_usage.get(k):
-                usage_collector[k] = usage_collector.get(k, 0) + int(final_usage[k])
-
+    final_content, _, final_usage = await call_shiteru_with_tools(endpoint, headers, follow_payload, timeout_sec)
+    _accumulate_usage(usage_collector, final_usage)
     return final_content

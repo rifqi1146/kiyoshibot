@@ -1,30 +1,20 @@
-
 import asyncio
 import logging
 import os
 import shutil
-import time
 import uuid
 from urllib.parse import urlparse
 
-from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
-from handlers.dl.proc import spawn_process, DEVNULL
+from handlers.dl.constants import TMP_DIR
+from handlers.dl.progress import edit_status
+from handlers.dl.utils import TTLProbeCache, extract_mp3_ffmpeg, sanitize_filename
 
-from .constants import BDSMLUST_PROGRESS_INTERVAL
 from . import extractor
+from .constants import STATIC_PATH_PREFIXES
 
 log = logging.getLogger(__name__)
 
-_PROBE_CACHE: dict = {}
-_CACHE_TTL = 300.0
-
-_STATIC_PREFIXES = (
-    "search", "categories", "bdsm-pornstars", "bdsm-studios",
-    "kink-channels", "bdsm-tags", "bdsm-guides", "bdsm-glossary",
-    "bdsm-test", "what-is-bdsm", "category", "tag", "page",
-    "partners", "contact", "2257-2",
-)
+_PROBE_CACHE = TTLProbeCache(300.0)
 
 
 def is_bdsmlust_url(url: str) -> bool:
@@ -38,41 +28,16 @@ def is_bdsmlust_url(url: str) -> bool:
     if not path:
         return False
     parts = path.split("/")
-    if parts[0].lower() in _STATIC_PREFIXES:
-        return False
-    return True
-
-
-def _prune_cache():
-    now = time.time()
-    for key in [k for k, v in list(_PROBE_CACHE.items())
-                if now - v.get("ts", 0) > _CACHE_TTL]:
-        _PROBE_CACHE.pop(key, None)
-
-
-def cache_probe(post_url: str, probe: dict) -> None:
-    _prune_cache()
-    _PROBE_CACHE[(post_url or "").strip()] = {"ts": time.time(), "probe": probe}
-
-
-def peek_probe(post_url: str) -> dict | None:
-    key = (post_url or "").strip()
-    item = _PROBE_CACHE.get(key)
-    if not item:
-        return None
-    if time.time() - item.get("ts", 0) > _CACHE_TTL:
-        _PROBE_CACHE.pop(key, None)
-        return None
-    return item.get("probe")
+    return parts[0].lower() not in STATIC_PATH_PREFIXES
 
 
 def probe_bdsmlust(raw_url: str) -> dict:
     url = (raw_url or "").strip()
-    cached = peek_probe(url)
+    cached = _PROBE_CACHE.get(url)
     if cached:
         return cached
     data = extractor.scrape_post(url)
-    cache_probe(url, data)
+    _PROBE_CACHE.set(url, data)
     return data
 
 
@@ -91,10 +56,10 @@ async def bdsmlust_download(
     del format_id, has_audio, known_size, engine
     url = (raw_url or "").strip()
 
-    probe = peek_probe(url)
+    probe = _PROBE_CACHE.get(url)
     if not probe:
         probe = await asyncio.to_thread(extractor.scrape_post, url)
-        cache_probe(url, probe)
+        _PROBE_CACHE.set(url, probe)
 
     title = probe.get("title") or "BDSMLust Video"
 
@@ -105,7 +70,6 @@ async def bdsmlust_download(
     try:
         notify = bool(status_msg_id)
         if notify and not metadata_ready:
-            from handlers.dl.progress import edit_status
             await edit_status(
                 bot, chat_id, status_msg_id,
                 "<b>Downloading BDSMLust...</b>", label="BDSMLust",
@@ -122,22 +86,15 @@ async def bdsmlust_download(
         )
 
         final_path = res["path"]
+        file_prefix = uuid.uuid4().hex[:10]
 
         if fmt_key == "mp3":
-            mp3_path = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp3")
-            ffmpeg_cmd = [
-                "ffmpeg", "-y", "-i", final_path,
-                "-vn", "-c:a", "libmp3lame", "-q:a", "2",
+            mp3_path = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp3")
+            await extract_mp3_ffmpeg(
+                final_path,
                 mp3_path,
-            ]
-            proc = await spawn_process(
-                *ffmpeg_cmd,
-                stdout=DEVNULL,
-                stderr=DEVNULL,
+                error_msg="Failed to extract MP3 audio from BDSMLust video.",
             )
-            await proc.wait()
-            if proc.returncode != 0 or not os.path.exists(mp3_path):
-                raise RuntimeError("Failed to extract MP3 audio from BDSMLust video.")
             return {
                 "path": mp3_path,
                 "title": title,
@@ -146,7 +103,7 @@ async def bdsmlust_download(
                 "artist": "BDSMLust",
             }
 
-        out_video = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp4")
+        out_video = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp4")
         shutil.move(final_path, out_video)
         return {
             "path": out_video,

@@ -4,15 +4,17 @@ import logging
 import time
 from collections import OrderedDict
 
-from .constants import (
-    USE_NATIVE,
-    NATIVE_TIMEOUT,
-    NATIVE_IMPERSONATE,
-    NATIVE_CACHE_TTL,
-    NATIVE_CACHE_MAX,
-    USER_AGENT,
-)
+from curl_cffi.requests import AsyncSession
 
+from .constants import (
+    NATIVE_CACHE_MAX,
+    NATIVE_CACHE_TTL,
+    NATIVE_IMPERSONATE,
+    NATIVE_TIMEOUT,
+    USER_AGENT,
+    USE_NATIVE,
+)
+from .utils import tiktok_cookie_records, tiktok_cookie_source_signature
 log = logging.getLogger(__name__)
 
 _CACHE_TTL = NATIVE_CACHE_TTL
@@ -62,8 +64,6 @@ def stats() -> dict:
 
 
 def _apply_cookies(session) -> None:
-    from .utils import tiktok_cookie_records
-
     for domain, name, value in tiktok_cookie_records():
         try:
             session.cookies.set(name, value, domain=domain)
@@ -73,8 +73,6 @@ def _apply_cookies(session) -> None:
 
 async def _client():
     global _session, _cookie_signature
-    from .utils import tiktok_cookie_source_signature
-
     signature = tiktok_cookie_source_signature()
     async with _init_lock:
         if _session is not None and _cookie_signature != signature:
@@ -87,8 +85,6 @@ async def _client():
                 log.debug("TikTok native session recycle failed | err=%r", exc)
             log.info("TikTok native session recycled | reason=cookies changed")
         if _session is None:
-            from curl_cffi.requests import AsyncSession
-
             _session = AsyncSession(impersonate=NATIVE_IMPERSONATE, timeout=NATIVE_TIMEOUT)
             _apply_cookies(_session)
             _cookie_signature = signature
@@ -221,8 +217,6 @@ async def fetch_item(video_id: str) -> dict:
 
 
 async def fetch_detail(video_id: str, parse) -> dict:
-    from .utils import tiktok_cookie_source_signature
-
     vid = str(video_id or "").strip()
     if _session is not None and _cookie_signature != tiktok_cookie_source_signature():
         await _client()

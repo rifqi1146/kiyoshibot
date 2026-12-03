@@ -2,23 +2,24 @@ import asyncio
 import logging
 import os
 import re
-import subprocess
 import shutil
-import time
+import subprocess
 import uuid
 from urllib.parse import urlparse
 
+import curl_cffi.requests as curl_requests
+from bs4 import BeautifulSoup
 from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
-from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
+from handlers.dl.proc import DEVNULL, PIPE, spawn_process
+from handlers.dl.progress import TransferStats, edit_status
+from handlers.dl.utils import FileSizeLimitExceeded, TTLProbeCache, extract_mp3_ffmpeg, sanitize_filename
 
-from .constants import ANICHIN_HOSTS, MIRROR_MAX_ATTEMPTS, PROGRESS_INTERVAL, UA
 from . import extractor
+from .constants import ANICHIN_HOSTS, MIRROR_MAX_ATTEMPTS, PROGRESS_INTERVAL, UA
 
 log = logging.getLogger(__name__)
 
-_PROBE_CACHE: dict = {}
-_CACHE_TTL = 300.0
-
+_PROBE_CACHE = TTLProbeCache(300.0)
 
 def is_anichin_url(url: str) -> bool:
     parsed = urlparse((url or "").strip())
@@ -30,18 +31,11 @@ def is_anichin_url(url: str) -> bool:
     path = (parsed.path or "").strip("/")
     if not path:
         return False
-    if path.split("/")[0] in ("anime", "ongoing", "completed", "upcoming-donghua", "drop",
-                              "genres", "az-lists", "schedule", "bookmark", "blog",
-                              "privacy-policy-2", "riwayat-menonton", "anichin-vip", "anichin-cafe"):
-        return False
-    return True
-
-
-def _prune_cache() -> None:
-    now = time.time()
-    for key in [k for k, v in list(_PROBE_CACHE.items()) if now - v.get("ts", 0) > _CACHE_TTL]:
-        _PROBE_CACHE.pop(key, None)
-
+    return path.split("/")[0] not in (
+        "anime", "ongoing", "completed", "upcoming-donghua", "drop",
+        "genres", "az-lists", "schedule", "bookmark", "blog",
+        "privacy-policy-2", "riwayat-menonton", "anichin-vip", "anichin-cafe",
+    )
 
 def _has_stream(stream: dict | None) -> bool:
     if not stream or not isinstance(stream, dict):
@@ -49,25 +43,8 @@ def _has_stream(stream: dict | None) -> bool:
     return bool(stream.get("variants") or stream.get("segments") or stream.get("direct_url"))
 
 
-def cache_probe(url: str, probe: dict) -> None:
-    _prune_cache()
-    _PROBE_CACHE[(url or "").strip()] = {"ts": time.time(), "probe": probe}
-
-
-def peek_probe(url: str) -> dict | None:
-    item = _PROBE_CACHE.get((url or "").strip())
-    if not item:
-        return None
-    if time.time() - item.get("ts", 0) > _CACHE_TTL:
-        _PROBE_CACHE.pop((url or "").strip(), None)
-        return None
-    return item.get("probe")
-
 
 def _scrape_series_latest_episode(url: str) -> dict | None:
-    import re as _re
-    from bs4 import BeautifulSoup
-
     code, raw, _ = extractor._get(url)
     if code != 200 or not raw:
         return None
@@ -87,13 +64,13 @@ def _scrape_series_latest_episode(url: str) -> dict | None:
     title = li.select_one("div.epl-title")
     return {
         "episode_url": href,
-        "title": _re.sub(r"\s+", " ", title.get_text(" ", strip=True)) if title else "",
+        "title": re.sub(r"\s+", " ", title.get_text(" ", strip=True)) if title else "",
     }
 
 
 def probe_anichin(raw_url: str) -> dict:
     url = (raw_url or "").strip()
-    cached = peek_probe(url)
+    cached = _PROBE_CACHE.get(url)
     if cached:
         return cached
 
@@ -240,9 +217,9 @@ def probe_anichin(raw_url: str) -> dict:
         stream.get("kind") or "-", stream.get("label") or "-",
         len(probe["servers"]),
     )
-    cache_probe(url, probe)
+    _PROBE_CACHE.set(url, probe)
     if (raw_url or "").strip() != url:
-        cache_probe((raw_url or "").strip(), probe)
+        _PROBE_CACHE.set((raw_url or "").strip(), probe)
     return probe
 
 
@@ -255,52 +232,55 @@ def _gdrive_id(url: str) -> str:
 
 
 def _download_gdrive(gid: str, out_path: str) -> int:
-    import curl_cffi.requests as curl_requests
-
     h = {"User-Agent": UA}
     url = f"https://drive.usercontent.google.com/download?id={gid}&export=download"
     r = curl_requests.get(url, headers=h, impersonate="chrome", timeout=120, stream=True)
-    ct = (r.headers.get("content-type") or "").lower()
+    try:
+        ct = (r.headers.get("content-type") or "").lower()
 
-    if "text/html" in ct:
-        text = r.content.decode("utf-8", "ignore")
-        if "quota" in text.lower():
-            raise RuntimeError("Google Drive quota exceeded.")
-        m = re.search(r'name="confirm"\s+value="([^"]+)"', text)
-        if not m:
-            m = re.search(r'href="(/uc\?export=download[^"]*confirm=[^"]+)"', text)
-            if m:
+        if "text/html" in ct:
+            text = r.content.decode("utf-8", "ignore")
+            if "quota" in text.lower():
+                raise RuntimeError("Google Drive quota exceeded.")
+            m = re.search(r'name="confirm"\s+value="([^"]+)"', text)
+            if not m:
+                m = re.search(r'href="(/uc\?export=download[^"]*confirm=[^"]+)"', text)
+                if m:
+                    r.close()
+                    r = curl_requests.get(
+                        "https://drive.google.com" + m.group(1).replace("&amp;", "&"),
+                        headers=h, impersonate="chrome", timeout=120, stream=True,
+                    )
+                else:
+                    raise RuntimeError("Google Drive requires an unrecognized confirmation.")
+            else:
+                r.close()
                 r = curl_requests.get(
-                    "https://drive.google.com" + m.group(1).replace("&amp;", "&"),
+                    "https://drive.usercontent.google.com/download",
+                    params={"id": gid, "export": "download", "confirm": m.group(1)},
                     headers=h, impersonate="chrome", timeout=120, stream=True,
                 )
-            else:
-                raise RuntimeError("Google Drive requires an unrecognized confirmation.")
-        else:
-            r = curl_requests.get(
-                "https://drive.usercontent.google.com/download",
-                params={"id": gid, "export": "download", "confirm": m.group(1)},
-                headers=h, impersonate="chrome", timeout=120, stream=True,
-            )
-            ct = (r.headers.get("content-type") or "").lower()
+                ct = (r.headers.get("content-type") or "").lower()
 
-    if r.status_code != 200 or "html" in ct:
-        raise RuntimeError(f"Google Drive did not return a video ({r.status_code}, {ct or 'no ct'}).")
+        if r.status_code != 200 or "html" in ct:
+            raise RuntimeError(f"Google Drive did not return a video ({r.status_code}, {ct or 'no ct'}).")
 
-    total = 0
-    with open(out_path, "wb") as f:
-        for chunk in r.iter_content(chunk_size=1024 * 1024):
-            if chunk:
-                f.write(chunk)
-                total += len(chunk)
-                if total > MAX_TG_SIZE:
-                    raise FileSizeLimitExceeded("File exceeds the 2GB limit.")
-    return total
-
+        total = 0
+        with open(out_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+                    total += len(chunk)
+                    if total > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds the 2GB limit.")
+        return total
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
 
 def _download_stream(url: str, out_path: str, referer: str = "") -> int:
-    import curl_cffi.requests as curl_requests
-
     with_headers = {"User-Agent": UA}
     if referer:
         with_headers["Referer"] = extractor._header_safe(referer)
@@ -358,9 +338,6 @@ async def _download_segments_parallel(
     est_total: int = 0,
     concurrency: int = 12,
 ) -> int:
-    import curl_cffi.requests as curl_requests
-    from handlers.dl.progress import TransferStats
-
     audio_segments = list(audio_segments or [])
     stats = TransferStats(max(0, int(est_total or 0)))
     work_dir = out_path + ".parts"
@@ -458,7 +435,7 @@ async def _download_segments_parallel(
             cmd += ["-i", a_mp4]
         cmd += ["-c", "copy", "-movflags", "+faststart", out_path]
         res = await asyncio.to_thread(
-            subprocess.run, cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            subprocess.run, cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600,
         )
         if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
             err = (res.stderr or b"").decode("utf-8", "replace").strip()[-300:]
@@ -478,9 +455,8 @@ async def _download_segments_parallel(
         "-movflags", "+faststart", out_path,
     ]
     res1 = await asyncio.to_thread(
-        subprocess.run, cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        subprocess.run, cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600,
     )
-
     if res1.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
         err1 = (res1.stderr or b"").decode("utf-8", "replace").strip()[-300:]
         log.warning("ffmpeg -f concat failed (exit=%s: %s), trying byte-concat", res1.returncode, err1)
@@ -492,7 +468,7 @@ async def _download_segments_parallel(
                 "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", out_path,
             ]
             res2 = await asyncio.to_thread(
-                subprocess.run, cmd2, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                subprocess.run, cmd2, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600,
             )
             if res2.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
                 err2 = (res2.stderr or b"").decode("utf-8", "replace").strip()[-300:]
@@ -508,35 +484,45 @@ async def _download_segments_parallel(
     return os.path.getsize(out_path)
 
 
-async def _run_ffmpeg_hls(playlist_url: str, referer: str, out_path: str,
-                           bot=None, chat_id=None, status_msg_id=None,
-                           title: str = "Anichin", notify: bool = False,
-                           est_total: int = 0) -> None:
-    from handlers.dl.progress import TransferStats
-
+async def _run_ffmpeg_hls(
+    playlist_url: str,
+    referer: str,
+    out_path: str,
+    bot=None,
+    chat_id=None,
+    status_msg_id=None,
+    title: str = "Anichin",
+    notify: bool = False,
+    est_total: int = 0,
+    timeout: float = 900.0,
+) -> None:
+    safe_ua = (UA or "").replace("\r", "").replace("\n", "")
+    safe_ref = (referer or playlist_url or "").replace("\r", "").replace("\n", "")
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
-        "-user_agent", UA,
-        "-headers", f"Referer: {referer or playlist_url}\r\n",
+        "-user_agent", safe_ua,
+        "-headers", f"Referer: {safe_ref}\r\n",
         "-i", playlist_url,
         "-c", "copy", "-movflags", "+faststart",
         out_path,
     ]
-    proc = await asyncio.to_thread(
-        subprocess.Popen,
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    proc = await spawn_process(*cmd, stdout=DEVNULL, stderr=PIPE)
 
     stats = TransferStats(max(0, int(est_total or 0)))
+    loop = asyncio.get_running_loop()
+    started = loop.time()
 
     async def _drain():
-        _, err = await asyncio.to_thread(proc.communicate)
+        _, err = await proc.communicate()
         return err or b""
 
     drain_task = asyncio.create_task(_drain())
     while proc.poll() is None:
+        if timeout and (loop.time() - started) > timeout:
+            proc.kill()
+            await proc.wait()
+            drain_task.cancel()
+            raise RuntimeError(f"ffmpeg HLS timeout after {timeout}s")
         if os.path.exists(out_path):
             try:
                 cur = os.path.getsize(out_path)
@@ -544,10 +530,7 @@ async def _run_ffmpeg_hls(playlist_url: str, referer: str, out_path: str,
                 cur = 0
             stats.sample(cur)
             if cur > MAX_TG_SIZE:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                proc.kill()
                 break
             if notify and status_msg_id:
                 await stats.emit(
@@ -571,7 +554,6 @@ async def _run_ffmpeg_hls(playlist_url: str, referer: str, out_path: str,
         raise FileSizeLimitExceeded("File exceeds the 2GB limit.")
     stats.log_done("Anichin download", label="Anichin")
 
-
 async def anichin_server(
     raw_url: str,
     fmt_key: str,
@@ -587,17 +569,15 @@ async def anichin_server(
     del has_audio, known_size, engine
     url = (raw_url or "").strip()
 
-    probe = peek_probe(url)
+    probe = _PROBE_CACHE.get(url)
     if not probe:
         probe = await asyncio.to_thread(probe_anichin, url)
-        cache_probe(url, probe)
-
+        _PROBE_CACHE.set(url, probe)
     servers = probe.get("servers") or []
     if not servers:
         raise RuntimeError("No streaming servers found on this page.")
 
     if not metadata_ready and status_msg_id:
-        from handlers.dl.progress import edit_status
         await edit_status(bot, chat_id, status_msg_id,
                           "<b>Resolving stream...</b>", label="Anichin")
 
@@ -660,7 +640,6 @@ async def anichin_server(
             title, kind, info.get("label"), width, height, len(segments),
         )
         if not metadata_ready and status_msg_id:
-            from handlers.dl.progress import edit_status
             await edit_status(bot, chat_id, status_msg_id,
                               "<b>Downloading...</b>", label="Anichin")
 
@@ -685,16 +664,14 @@ async def anichin_server(
             raise RuntimeError("Server download produced an empty file.")
         log.info("Anichin server success | title=%r kind=%s", title, kind)
 
+        file_prefix = uuid.uuid4().hex[:10]
         if fmt_key == "mp3":
-            mp3_path = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp3")
-            res_mp3 = await asyncio.to_thread(
-                subprocess.run,
-                ["ffmpeg", "-y", "-i", temp_video,
-                 "-vn", "-c:a", "libmp3lame", "-q:a", "2", mp3_path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            mp3_path = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp3")
+            await extract_mp3_ffmpeg(
+                temp_video,
+                mp3_path,
+                error_msg="Failed to extract MP3 from server video.",
             )
-            if res_mp3.returncode != 0 or not os.path.exists(mp3_path):
-                raise RuntimeError("Failed to extract MP3 from server video.")
             return {
                 "path": mp3_path,
                 "title": title,
@@ -703,7 +680,7 @@ async def anichin_server(
                 "artist": "Anichin",
             }
 
-        out_video = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp4")
+        out_video = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp4")
         shutil.move(temp_video, out_video)
         return {
             "path": out_video,
@@ -739,11 +716,10 @@ async def anichin_download(
             format_id=format_id, metadata_ready=metadata_ready,
         )
 
-    probe = peek_probe(url)
+    probe = _PROBE_CACHE.get(url)
     if not probe:
         probe = await asyncio.to_thread(probe_anichin, url)
-        cache_probe(url, probe)
-
+        _PROBE_CACHE.set(url, probe)
     title = probe.get("title") or "Anichin Video"
     mirrors = probe.get("mirrors") or []
     stream = probe.get("stream") or {}
@@ -769,7 +745,6 @@ async def anichin_download(
     target = targets[0]
 
     if not metadata_ready and status_msg_id:
-        from handlers.dl.progress import edit_status
         await edit_status(
             bot, chat_id, status_msg_id,
             f"<b>Resolving {target.get('label') or 'video'}...</b>", label="Anichin",
@@ -872,16 +847,14 @@ async def anichin_download(
             raise RuntimeError(f"All hosts failed. Last error: {last_err}")
 
         label = target.get("label") or "video"
+        file_prefix = uuid.uuid4().hex[:10]
         if fmt_key == "mp3":
-            mp3_path = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp3")
-            res_mp3 = await asyncio.to_thread(
-                subprocess.run,
-                ["ffmpeg", "-y", "-i", temp_video,
-                 "-vn", "-c:a", "libmp3lame", "-q:a", "2", mp3_path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            mp3_path = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp3")
+            await extract_mp3_ffmpeg(
+                temp_video,
+                mp3_path,
+                error_msg="Failed to extract MP3 from video.",
             )
-            if res_mp3.returncode != 0 or not os.path.exists(mp3_path):
-                raise RuntimeError("Failed to extract MP3 from video.")
             return {
                 "path": mp3_path,
                 "title": title,
@@ -890,7 +863,7 @@ async def anichin_download(
                 "artist": "Anichin",
             }
 
-        out_video = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp4")
+        out_video = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp4")
         shutil.move(temp_video, out_video)
         hm = re.search(r"(\d+)", label)
         height = int(hm.group(1)) if hm else 480

@@ -305,7 +305,7 @@ def build_episodes_content(
     )
 
     plain_html = (
-        f"<b>📦 Select Episode</b>\n"
+        "<b>📦 Select Episode</b>\n"
         f"<code>{t_esc}</code>\n\n"
         f"<b>Season {se_num}:</b> {max_ep} episodes · Page {page + 1} of {max_page}\n\n"
         "Choose an episode to download:"

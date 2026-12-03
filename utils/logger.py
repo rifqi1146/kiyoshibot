@@ -10,6 +10,7 @@ log = logging.getLogger(__name__)
 
 _COMMAND_NAMES: set[str] | None = None
 
+
 def _command_names() -> set[str]:
     global _COMMAND_NAMES
     if _COMMAND_NAMES is None:
@@ -23,12 +24,15 @@ def _command_names() -> set[str]:
         _COMMAND_NAMES = names
     return _COMMAND_NAMES
 
+
 def _is_image_document(msg) -> bool:
     doc = getattr(msg, "document", None)
     return bool(doc and str(doc.mime_type or "").lower().startswith("image/"))
 
+
 def _is_loggable_reply_media(msg) -> bool:
     return bool(msg.photo or msg.sticker or _is_image_document(msg))
+
 
 def _media_label(msg) -> str:
     if msg.photo:
@@ -38,6 +42,7 @@ def _media_label(msg) -> str:
     if _is_image_document(msg):
         return "Image Document"
     return "Media"
+
 
 async def _copy_or_forward_message(bot, from_chat_id: int, message_id: int):
     try:
@@ -60,6 +65,7 @@ async def _copy_or_forward_message(bot, from_chat_id: int, message_id: int):
         log.warning("Copy log message failed | chat_id=%s message_id=%s err=%r", from_chat_id, message_id, e)
     return None
 
+
 async def log_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not LOG_CHAT_ID or not msg or not msg.from_user:
@@ -77,10 +83,10 @@ async def log_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_type = str(chat.type or "unknown").upper()
     chat_name = chat.title or chat.full_name or "Private"
     text = (msg.text or msg.caption or "").strip()
-    
+
     is_command = text.startswith("/") or text.startswith("$")
     has_dl_link = any(domain in text.lower() for domain in AUTO_DOWNLOAD_DOMAINS)
-    
+
     should_forward = False
     forward_chat_id = None
     forward_message_id = None
@@ -108,11 +114,11 @@ async def log_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
             content = f"<i>{html.escape(_media_label(msg))} forwarded below</i>"
         else:
             content = html.escape(text) if text else "<i>(non-text message)</i>"
-            
+
     elif has_dl_link:
         title = "<b>Auto-Download Link Detected</b>"
         content = f"<code>{html.escape(text)}</code>"
-        
+
     else:
         return
 

@@ -6,17 +6,19 @@ from telegram.ext import ContextTypes
 from utils.config import OWNER_ID
 
 from database.nsfw_db import (
-    nsfw_db_init as nsfw_db_init,
     is_nsfw_allowed,
     set_nsfw,
     get_all_enabled,
+    nsfw_db_init,
 )
+
+__all__ = ["is_admin_or_owner", "nsfw_cmd", "nsfw_db_init"]
 
 async def is_admin_or_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user = update.effective_user
     chat = update.effective_chat
 
-    if user.id in OWNER_ID:
+    if user and int(user.id) in OWNER_ID:
         return True
 
     if chat.type not in ("group", "supergroup"):
@@ -39,7 +41,7 @@ async def nsfw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     arg = context.args[0].lower() if context.args else ""
 
     if arg == "list":
-        if user.id not in OWNER_ID:
+        if not user or int(user.id) not in OWNER_ID:
             return
 
         groups = get_all_enabled()

@@ -8,7 +8,7 @@ async def is_admin_or_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     chat = update.effective_chat
     if not user or not chat:
         return False
-    if user.id in OWNER_ID:
+    if int(user.id) in OWNER_ID:
         return True
     if chat.type not in ("group", "supergroup"):
         return False

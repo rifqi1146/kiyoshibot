@@ -18,6 +18,7 @@ from .cache import (
 from .jobs import reset_asupan_delete_job, clear_asupan_delete_job, should_use_autodel
 from .constants import ASUPAN_COOLDOWN_SEC, ASUPAN_MESSAGE_KEYWORD_MAX, ASUPAN_REFILL_THRESHOLD, log
 
+
 async def asupann_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     chat = update.effective_chat
@@ -61,7 +62,7 @@ async def asupann_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
         )
     if sub == "list":
-        if user.id not in OWNER_ID:
+        if not user or int(user.id) not in OWNER_ID:
             return
         if not state.ASUPAN_ENABLED_CHATS:
             return await update.message.reply_text("No groups have Asupan enabled yet.")
@@ -74,6 +75,7 @@ async def asupann_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 lines.append(f"• <code>{cid}</code>")
         return await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
 
 async def autodel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -113,7 +115,7 @@ async def autodel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
         )
     if arg == "list":
-        if user.id not in OWNER_ID:
+        if not user or int(user.id) not in OWNER_ID:
             return
         if not state.AUTODEL_ENABLED_CHATS:
             return await update.message.reply_text("No groups have auto delete Asupan enabled.")
@@ -126,6 +128,7 @@ async def autodel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 lines.append(f"• <code>{cid}</code>")
         return await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
 
 async def asupan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_join_or_block(update, context):
@@ -182,8 +185,11 @@ async def asupan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await msg.edit_text(f"❌ Failed: {e}")
 
+
 async def asupan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    if not q or not q.message or not q.from_user:
+        return
     user_id = q.from_user.id
     try:
         _, action, owner_id = q.data.split(":")
@@ -204,7 +210,7 @@ async def asupan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         return
-    if user_id not in OWNER_ID:
+    if int(user_id) not in OWNER_ID:
         now = time.time()
         last = state.ASUPAN_COOLDOWN.get(user_id, 0)
         if now - last < ASUPAN_COOLDOWN_SEC:
@@ -268,6 +274,7 @@ async def asupan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
     finally:
         state.ASUPAN_INFLIGHT.discard(msg_key)
+
 
 async def send_asupan_once(bot):
     if not LOG_CHAT_ID:

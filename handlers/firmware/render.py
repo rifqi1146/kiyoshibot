@@ -15,15 +15,6 @@ def _filter_items(items: list[dict], region_key: str | None, type_key: str | Non
     return out
 
 
-def _short_version(version: str) -> str:
-    v = (version or "").strip()
-    if not v:
-        return "N/A"
-    if len(v) > 12 and v.count(".") >= 3:
-        return ".".join(v.split(".")[:4])
-    return v
-
-
 def _rom_flavour(version: str) -> str:
     return "HyperOS" if (version or "").upper().startswith("OS") else "MIUI"
 
@@ -131,7 +122,7 @@ def build_matches_content(query: str, matches: list[tuple[str, str]]) -> tuple[s
         for i, (codename, name) in enumerate(matches, start=1)
     ]
     plain_html = (
-        f"<b>Device Matches</b>\n"
+        "<b>Device Matches</b>\n"
         f"Query: <code>{html.escape(query)}</code> · {total} device(s) found\n\n"
         + "\n".join(plain_blocks)
     )
@@ -409,7 +400,7 @@ def build_mirrors_content(item: dict, blocks: dict) -> tuple[str, str, InlineKey
         ])
 
     rows.append([
-        InlineKeyboardButton("Back to List", callback_data=f"{PREFIX}:list:{item.get('_session_id','')}:0"),
+        InlineKeyboardButton("Back to List", callback_data=f"{PREFIX}:list:{item.get('_session_id', '')}:0"),
         InlineKeyboardButton("Close", callback_data=f"{PREFIX}:close:0:0"),
     ])
 

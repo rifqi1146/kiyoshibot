@@ -65,4 +65,3 @@ def get_all_enabled():
             "SELECT chat_id FROM nsfw_groups WHERE enabled=1"
         )
         return [int(r[0]) for r in cur.fetchall()]
-        

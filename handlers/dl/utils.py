@@ -1,7 +1,16 @@
+import asyncio
+import ipaddress
+import json
 import os
 import re
+import socket
 import subprocess
+import time
 import unicodedata
+from urllib.parse import urlparse, urlsplit
+
+from .constants import MAX_TG_SIZE
+
 
 def progress_bar(percent: float, length: int = 10) -> str:
     try:
@@ -119,7 +128,7 @@ def is_invalid_video(path: str) -> bool:
             text=True,
             timeout=15,
         )
-        info = __import__("json").loads(p.stdout)
+        info = json.loads(p.stdout)
         stream = info["streams"][0]
 
         duration = float(stream.get("duration", 0))
@@ -130,8 +139,10 @@ def is_invalid_video(path: str) -> bool:
     except Exception:
         return True
 
+
 class FileSizeLimitExceeded(RuntimeError):
     pass
+
 
 class AdultContentNotAllowed(RuntimeError):
     def __init__(self, message: str, reason: str = ""):
@@ -142,16 +153,14 @@ def is_media_content_type(content_type: str | None) -> bool:
     ct = (content_type or "").strip().lower().split(";")[0].strip()
     if not ct:
         return True
-    if ct.startswith(("video/", "audio/", "image/", "application/octet-stream", "binary/octet-stream")):
-        return True
-    if ct in ("application/x-mpegurl", "application/vnd.apple.mpegurl"):
-        return True
-    return False
+    return ct.startswith(("video/", "audio/", "image/", "application/octet-stream", "binary/octet-stream")) or ct in (
+        "application/x-mpegurl",
+        "application/vnd.apple.mpegurl",
+    )
 
 
 def host_from_url(url: str) -> str:
     try:
-        from urllib.parse import urlparse
         return (urlparse((url or "").strip()).hostname or "").lower()
     except Exception:
         return ""
@@ -167,14 +176,64 @@ def host_matches_domain(host: str, domain: str) -> bool:
         clean = host.split(":", 1)[0]
         if clean.startswith("www."):
             clean = clean[4:]
-        if clean.startswith(base) and "." not in clean[len(base):]:
-            return True
-        return False
+        return clean.startswith(base) and "." not in clean[len(base):]
     return host == domain or host.endswith("." + domain)
 
 
+def _is_disallowed_ip(ip_obj) -> bool:
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None and _is_disallowed_ip(mapped):
+        return True
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
+def validate_public_http_url(url: str) -> str:
+    text = (url or "").strip()
+    if not text or text.startswith("-"):
+        raise ValueError("Invalid URL.")
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise ValueError("Invalid URL.")
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("Malformed URL.") from exc
+    del port
+    if (parts.scheme or "").lower() not in ("http", "https"):
+        raise ValueError("Only http/https URLs are supported.")
+    host = (parts.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        raise ValueError("URL has no host.")
+    if host in ("localhost", "metadata.google.internal") or host.endswith((".localhost", ".local")):
+        raise ValueError("Local or internal URLs are not allowed.")
+    ip_str = host.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_disallowed_ip(ip_obj):
+            raise ValueError("Private or local IP addresses are not allowed.")
+        return text
+    try:
+        packed = socket.inet_aton(ip_str)
+    except OSError:
+        packed = None
+    if packed is not None:
+        if _is_disallowed_ip(ipaddress.IPv4Address(packed)):
+            raise ValueError("Private or local IP addresses are not allowed.")
+    return text
+
+
 def check_media_size_limit(size_bytes: int | float, label: str = "File") -> None:
-    from .constants import MAX_TG_SIZE
     try:
         size = int(size_bytes or 0)
     except (TypeError, ValueError):
@@ -182,3 +241,121 @@ def check_media_size_limit(size_bytes: int | float, label: str = "File") -> None
     if size > MAX_TG_SIZE:
         gb = size / (1024 * 1024 * 1024)
         raise FileSizeLimitExceeded(f"{label} exceeds 2GB limit ({gb:.2f} GB). Download canceled.")
+
+
+class TTLProbeCache:
+    __slots__ = ("ttl", "max_entries", "_data")
+
+    def __init__(self, ttl: float = 300.0, max_entries: int = 512) -> None:
+        self.ttl = float(ttl)
+        self.max_entries = int(max_entries)
+        self._data: dict[str, tuple[float, object]] = {}
+
+    def prune(self, now: float | None = None) -> None:
+        cur = time.monotonic() if now is None else now
+        for k in [k for k, (ts, _) in self._data.items() if cur - ts > self.ttl]:
+            self._data.pop(k, None)
+        if self.max_entries > 0 and len(self._data) > self.max_entries:
+            overflow = len(self._data) - self.max_entries
+            oldest = sorted(self._data.items(), key=lambda kv: kv[1][0])[:overflow]
+            for k, _ in oldest:
+                self._data.pop(k, None)
+
+    def get(self, key: str):
+        k = (key or "").strip()
+        if not k:
+            return None
+        item = self._data.get(k)
+        if not item:
+            return None
+        ts, val = item
+        if time.monotonic() - ts > self.ttl:
+            self._data.pop(k, None)
+            return None
+        return val
+
+    def set(self, key: str, value) -> None:
+        k = (key or "").strip()
+        if not k:
+            return
+        now = time.monotonic()
+        self._data[k] = (now, value)
+        self.prune(now)
+
+    def pop(self, key: str) -> None:
+        self._data.pop((key or "").strip(), None)
+
+
+def extract_mp3_ffmpeg_sync(
+    src_path: str,
+    out_path: str,
+    *,
+    timeout: float = 600.0,
+    metadata: dict[str, str] | None = None,
+    error_msg: str = "Failed to extract MP3 audio from video.",
+) -> str:
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", src_path,
+        "-vn", "-acodec", "libmp3lame", "-q:a", "2",
+    ]
+    for k, v in (metadata or {}).items():
+        if v:
+            cmd.extend(["-metadata", f"{k}={v}"])
+    cmd.append(out_path)
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        raise RuntimeError(f"ffmpeg timeout after {timeout}s") from exc
+    if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        err = (res.stderr or "").strip()[-400:]
+        raise RuntimeError(f"{error_msg} ({err})" if err else error_msg)
+    return out_path
+
+
+async def extract_mp3_ffmpeg(
+    src_path: str,
+    out_path: str,
+    *,
+    timeout: float = 600.0,
+    error_msg: str = "Failed to extract MP3 audio from video.",
+) -> str:
+    from .proc import DEVNULL, PIPE, spawn_process
+
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", src_path,
+        "-vn", "-c:a", "libmp3lame", "-q:a", "2",
+        out_path,
+    ]
+    proc = await spawn_process(*cmd, stdout=DEVNULL, stderr=PIPE)
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        raise RuntimeError(f"ffmpeg timeout after {timeout}s") from exc
+    if proc.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        err = (stderr or b"").decode("utf-8", errors="ignore").strip()[-400:]
+        raise RuntimeError(f"{error_msg} ({err})" if err else error_msg)
+    return out_path

@@ -1,4 +1,3 @@
-import json
 import logging
 import re
 import time
@@ -7,18 +6,16 @@ from urllib.parse import quote_plus
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
 
-from handlers.dl.moviebox.extractor import fetch_detail
-
 from .constants import (
     API_BASE,
     BASE_URL,
     HTTP_TIMEOUT,
     INDEX_TTL,
     MAX_RESULTS,
-    POPULAR_TITLES,
+    SECTIONS,
     UA,
 )
-from .state import HOME_CACHE, TRENDING_CACHE
+from .state import HOME_CACHE
 
 log = logging.getLogger(__name__)
 
@@ -231,8 +228,6 @@ def fetch_home_sections() -> dict:
 
 
 def fetch_section_items(section_key: str, page: int = 1, per_page: int = 30) -> list[dict]:
-    from .constants import SECTIONS
-
     spec = SECTIONS.get(section_key)
     if not spec:
         return []
@@ -269,7 +264,3 @@ def fetch_section_items(section_key: str, page: int = 1, per_page: int = 30) -> 
         return [_subject_to_item(it) for it in items]
 
     return []
-
-
-def fetch_popular_titles() -> list[str]:
-    return list(POPULAR_TITLES)

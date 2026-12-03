@@ -74,7 +74,7 @@ def get_window(chat_id, message_id, count: int) -> list:
         return []
 
     start = max(0, idx - count + 1)
-    return items[start:idx + 1]
+    return items[start : idx + 1]
 
 
 def get_slice_after(chat_id, message_id, count: int) -> list:
@@ -98,7 +98,7 @@ def get_slice_after(chat_id, message_id, count: int) -> list:
     if idx < 0:
         return []
 
-    return items[idx:idx + count]
+    return items[idx : idx + count]
 
 
 def forget(chat_id) -> None:

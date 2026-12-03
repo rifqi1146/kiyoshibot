@@ -1,17 +1,16 @@
 import os
 import re
 import json
-import time
 import logging
 import asyncio
 from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
 
+from handlers.dl.aria2 import download_aria2
 from handlers.dl.constants import MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
 from handlers.dl.progress import TransferStats
-
+from handlers.dl.utils import FileSizeLimitExceeded, TTLProbeCache
 from .constants import (
     UA, HTTP_TIMEOUT, BASE_URL, CDN_RESOLVER, CDN_QUALITY_DIRS,
     DRAKORID_PROGRESS_INTERVAL,
@@ -29,9 +28,7 @@ _DIRECT_LINK_RE = re.compile(
 _QUALITY_RE = re.compile(r"drakor\.id\.(\d{3,4})p\.", re.I)
 _TITLE_TRIM = ("Sub Indo", "Drakor.id", "Nonton", " - ")
 
-_VARIANT_CACHE: dict = {}
-_CACHE_TTL = 300.0
-
+_VARIANT_CACHE = TTLProbeCache(300.0)
 
 def _new_session() -> curl_requests.Session:
     sess = curl_requests.Session(impersonate="chrome", headers={"User-Agent": UA})
@@ -55,29 +52,6 @@ def parse_url(url: str) -> tuple[str, int]:
         ep = 1
     return slug, max(1, ep)
 
-
-def _prune_cache():
-    now = time.time()
-    for key in [
-        k for k, v in list(_VARIANT_CACHE.items())
-        if now - v.get("ts", 0) > _CACHE_TTL
-    ]:
-        _VARIANT_CACHE.pop(key, None)
-
-
-def cache_variants(key: str, data: dict) -> None:
-    _prune_cache()
-    _VARIANT_CACHE[key] = {"ts": time.time(), "data": data}
-
-
-def peek_variants(key: str) -> dict | None:
-    item = _VARIANT_CACHE.get(key)
-    if not item:
-        return None
-    if time.time() - item.get("ts", 0) > _CACHE_TTL:
-        _VARIANT_CACHE.pop(key, None)
-        return None
-    return item.get("data")
 
 
 def _clean_title(raw: str, fallback: str) -> str:
@@ -125,9 +99,9 @@ def scrape_post(url: str) -> dict:
     if not slug:
         raise RuntimeError("Invalid Drakor.id URL.")
 
-    session = _new_session()
     detail_url = f"{BASE_URL}/nonton/{slug}/"
-    resp = session.get(detail_url, timeout=HTTP_TIMEOUT, headers={"Referer": f"{BASE_URL}/"})
+    with _new_session() as session:
+        resp = session.get(detail_url, timeout=HTTP_TIMEOUT, headers={"Referer": f"{BASE_URL}/"})
     if resp.status_code == 404:
         raise FileNotFoundError(f"Drama not found (HTTP 404): {detail_url}")
     if resp.status_code != 200:
@@ -193,7 +167,6 @@ def scrape_post(url: str) -> dict:
         "url": detail_url,
         "restricted": is_restricted,
     }
-
 
 def _episode_from_direct_links(html_text: str) -> list[dict]:
     variants = []
@@ -321,7 +294,7 @@ def _resolve_via_api(slug: str, episode: int, session: curl_requests.Session) ->
 
 def resolve_episode(slug: str, episode: int, session: curl_requests.Session | None = None) -> list[dict]:
     key = f"{slug}:{episode}"
-    cached = peek_variants(key)
+    cached = _VARIANT_CACHE.get(key)
     if cached:
         return cached.get("variants") or []
 
@@ -351,7 +324,7 @@ def resolve_episode(slug: str, episode: int, session: curl_requests.Session | No
             v["fps"] = "-"
 
         if variants:
-            cache_variants(key, {"variants": variants, "ts": time.time()})
+            _VARIANT_CACHE.set(key, {"variants": variants})
         return variants
     finally:
         if own:
@@ -392,7 +365,6 @@ async def download_video(
     label = f"Drakor.id {target.get('label')}"
 
     try:
-        from handlers.dl.aria2 import download_aria2
         ok = await download_aria2(
             dl_url, out_path,
             headers=headers, total_size=total_hint,
@@ -409,14 +381,17 @@ async def download_video(
         log.warning("Drakor.id aria2c exception, fallback streaming | err=%r", e)
 
     def _get():
-        return curl_requests.get(
+        resp = curl_requests.get(
             dl_url, headers=headers, impersonate="chrome",
             stream=True, timeout=HTTP_TIMEOUT,
         )
+        if resp.status_code not in (200, 206):
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP {code} saat mengunduh video Drakor.id.")
+        return resp
 
     resp = await asyncio.to_thread(_get)
-    if resp.status_code not in (200, 206):
-        raise RuntimeError(f"HTTP {resp.status_code} saat mengunduh video Drakor.id.")
 
     try:
         total = int(resp.headers.get("Content-Length") or 0)
@@ -431,17 +406,17 @@ async def download_video(
     stats = TransferStats(total)
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 512):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                stats.sample(stats.downloaded + len(chunk))
-                if stats.downloaded > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
-        resp.close()
-
+        try:
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 512):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    stats.sample(stats.downloaded + len(chunk))
+                    if stats.downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            resp.close()
     if notify and status_msg_id:
         await stats.emit(
             bot=bot, chat_id=chat_id, status_msg_id=status_msg_id,

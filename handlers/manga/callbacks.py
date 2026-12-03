@@ -6,12 +6,12 @@ from telegram.ext import ContextTypes
 from database import premium
 from database.nsfw_db import is_nsfw_allowed
 from handlers.join import require_join_or_block
+from utils.menu_lock import guard_callback_owner
 
 from . import search
 from .maid import handle_maid_callback
 from .mangadex import handle_mangadex_callback
 from .nhentai import handle_nhentai_callback
-from .state import _clear_message_lock, _ensure_callback_lock
 
 log = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ async def manga_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     data = query.data
 
-    if not await _ensure_callback_lock(query):
+    if not await guard_callback_owner(query):
         return
 
     if not await require_join_or_block(update, context):
@@ -47,7 +47,6 @@ async def manga_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "close_manga":
         await query.answer("Reader closed.")
-        _clear_message_lock(query.message.chat_id, query.message.message_id)
         try:
             return await query.message.delete()
         except Exception:

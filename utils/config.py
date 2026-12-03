@@ -3,6 +3,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+
 def require_env(name: str, cast=str):
     value = os.getenv(name)
     if not value:
@@ -11,7 +12,8 @@ def require_env(name: str, cast=str):
         return cast(value)
     except Exception:
         raise RuntimeError(f"Environment variable {name} must be {cast.__name__}")
-        
+
+
 def require_env_list(key: str) -> set[int]:
     val = os.getenv(key)
     if not val:
@@ -21,7 +23,8 @@ def require_env_list(key: str) -> set[int]:
         for x in val.split(",")
         if x.strip().isdigit()
     }
-    
+
+
 BOT_TOKEN = require_env("BOT_TOKEN")
 
 OWNER_ID = require_env_list("BOT_OWNER_ID")
@@ -43,7 +46,6 @@ GROQ_BASE = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_TIMEOUT = int(os.getenv("GROQ_TIMEOUT", "30"))
 COOLDOWN = int(os.getenv("GROQ_COOLDOWN", "2"))
-
 
 DONATE_URL = os.getenv("DONATE_URL")
 

@@ -3,6 +3,7 @@ from database.db import db_session
 BROADCAST_DB = "data/broadcast.sqlite3"
 _INIT_DONE = False
 
+
 def _db_init():
     global _INIT_DONE
     if _INIT_DONE:

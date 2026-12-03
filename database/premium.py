@@ -6,6 +6,7 @@ from utils.config import OWNER_ID
 CACA_DB_PATH = "data/caca.sqlite3"
 _PREMIUM_USERS = set()
 
+
 def _db():
     os.makedirs("data", exist_ok=True)
     con = sqlite3.connect(CACA_DB_PATH, timeout=30.0)
@@ -13,6 +14,7 @@ def _db():
     con.execute("PRAGMA synchronous=NORMAL;")
     con.execute("PRAGMA busy_timeout=30000;")
     return con
+
 
 def init_premium_db():
     global _PREMIUM_USERS
@@ -31,6 +33,7 @@ def init_premium_db():
     finally:
         con.close()
 
+
 def _table_exists() -> bool:
     con = _db()
     try:
@@ -39,12 +42,13 @@ def _table_exists() -> bool:
     finally:
         con.close()
 
+
 def init_if_needed():
     if not _PREMIUM_USERS:
         init_premium_db()
 
+
 def premium_add(user_id: int):
-    global _PREMIUM_USERS
     uid = int(user_id)
     init_if_needed()
     if uid in OWNER_ID:
@@ -60,8 +64,8 @@ def premium_add(user_id: int):
     finally:
         con.close()
 
+
 def premium_del(user_id: int):
-    global _PREMIUM_USERS
     uid = int(user_id)
     init_if_needed()
     if uid in OWNER_ID:
@@ -74,6 +78,7 @@ def premium_del(user_id: int):
     finally:
         con.close()
 
+
 def premium_list() -> list[int]:
     init_if_needed()
     con = _db()
@@ -84,6 +89,7 @@ def premium_list() -> list[int]:
         return list(dict.fromkeys([*OWNER_ID, *db_ids]))
     finally:
         con.close()
+
 
 def premium_load_set() -> set[int]:
     init_if_needed()
@@ -96,6 +102,7 @@ def premium_load_set() -> set[int]:
     finally:
         con.close()
 
+
 def is_premium(user_id: int, cache: set[int] | None = None) -> bool:
     uid = int(user_id)
     if uid in OWNER_ID:
@@ -104,25 +111,32 @@ def is_premium(user_id: int, cache: set[int] | None = None) -> bool:
     active_cache = cache if (cache is not None and len(cache) > 0) else _PREMIUM_USERS
     return uid in active_cache
 
+
 def init():
     init_premium_db()
+
 
 def add(uid: int):
     premium_add(uid)
 
+
 def remove(uid: int):
     premium_del(uid)
 
+
 def list_users() -> list[int]:
     return premium_list()
+
 
 def check(uid: int) -> bool:
     init_if_needed()
     return is_premium(uid, _PREMIUM_USERS)
 
+
 def cache_set() -> set[int]:
     init_if_needed()
     return set(_PREMIUM_USERS) | {int(x) for x in OWNER_ID}
+
 
 def load_set() -> set[int]:
     return premium_load_set()

@@ -4,16 +4,17 @@ import html as html_lib
 import logging
 import asyncio
 from curl_cffi import requests as curl_requests
-
+from handlers.dl.aria2 import download_aria2
 from handlers.dl.constants import MAX_TG_SIZE
-from handlers.dl.utils import FileSizeLimitExceeded
 from handlers.dl.progress import TransferStats
+from handlers.dl.utils import FileSizeLimitExceeded
+
 from .constants import (
-    UA,
     HTTP_TIMEOUT,
-    THISVID_REFERER,
     THISVID_ARIA2_CONNS,
     THISVID_PROGRESS_INTERVAL,
+    THISVID_REFERER,
+    UA,
 )
 log = logging.getLogger(__name__)
 
@@ -75,19 +76,19 @@ def _probe_format_size(url: str) -> int:
 def scrape_post(raw_url: str) -> dict:
     url = (raw_url or "").strip()
     headers = {"User-Agent": UA, "Referer": THISVID_REFERER}
-    sess = curl_requests.Session(impersonate="chrome")
-    try:
-        r = sess.get(url, headers=headers, timeout=HTTP_TIMEOUT, allow_redirects=True)
-    except Exception as e:
-        log.warning("ThisVid fetch failed | url=%s err=%r", url, e)
-        raise RuntimeError(f"Failed to fetch ThisVid page: {e}")
+    with curl_requests.Session(impersonate="chrome") as sess:
+        try:
+            r = sess.get(url, headers=headers, timeout=HTTP_TIMEOUT, allow_redirects=True)
+        except Exception as e:
+            log.warning("ThisVid fetch failed | url=%s err=%r", url, e)
+            raise RuntimeError(f"Failed to fetch ThisVid page: {e}")
 
-    if r.status_code == 404:
-        raise FileNotFoundError("Video not found on ThisVid.")
-    if r.status_code != 200:
-        raise RuntimeError(f"ThisVid returned HTTP {r.status_code}")
+        if r.status_code == 404:
+            raise FileNotFoundError("Video not found on ThisVid.")
+        if r.status_code != 200:
+            raise RuntimeError(f"ThisVid returned HTTP {r.status_code}")
 
-    html_text = r.text or ""
+        html_text = r.text or ""
     if "This video is a private video" in html_text:
         raise RuntimeError("ThisVid video is private and requires login.")
 
@@ -232,7 +233,8 @@ async def download_video(
     notify: bool = True,
     variants: list | None = None,
 ) -> dict:
-    all_vars = variants or (await asyncio.to_thread(scrape_post, url)).get("variants") or []
+    del variants
+    all_vars = (await asyncio.to_thread(scrape_post, url)).get("variants") or []
     chosen = (format_id or "").strip().lower()
     target = next((v for v in all_vars if v["format_id"].lower() == chosen or str(v["height"]) == chosen), None)
     if not target and all_vars:
@@ -249,7 +251,6 @@ async def download_video(
         )
 
     try:
-        from handlers.dl.aria2 import download_aria2
         ok = await download_aria2(
             dl_url,
             out_path,
@@ -282,7 +283,9 @@ async def download_video(
             timeout=HTTP_TIMEOUT,
         )
         if resp.status_code not in (200, 206):
-            raise RuntimeError(f"HTTP {resp.status_code} while downloading video.")
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP {code} while downloading video.")
         return resp
 
     resp = await asyncio.to_thread(_open_stream)
@@ -300,17 +303,17 @@ async def download_video(
     stats = TransferStats(total)
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=512 * 1024):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                stats.sample(stats.downloaded + len(chunk))
-                if stats.downloaded > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
-        resp.close()
-
+        try:
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=512 * 1024):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    stats.sample(stats.downloaded + len(chunk))
+                    if stats.downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            resp.close()
     if notify and status_msg_id:
         await stats.emit(
             bot=bot,

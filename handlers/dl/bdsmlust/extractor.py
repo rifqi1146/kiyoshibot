@@ -9,10 +9,9 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
 
 from handlers.dl.constants import MAX_TG_SIZE
-from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
+from handlers.dl.proc import DEVNULL, PIPE, resolve_aria2, spawn_process
 from handlers.dl.progress import TransferStats
-from handlers.dl.proc import spawn_process, DEVNULL, PIPE
-
+from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
 from .constants import (
     UA,
     HTTP_TIMEOUT,
@@ -163,106 +162,105 @@ def _resolve_embed_bdsmx(
 
 
 def scrape_post(url: str) -> dict:
-    session = curl_requests.Session(impersonate="chrome", headers={"User-Agent": UA})
-    resp = session.get(url, timeout=HTTP_TIMEOUT)
+    with curl_requests.Session(impersonate="chrome", headers={"User-Agent": UA}) as session:
+        resp = session.get(url, timeout=HTTP_TIMEOUT)
 
-    if resp.status_code == 404:
-        raise FileNotFoundError(f"Video not found (HTTP 404): {url}")
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code} saat mengakses BDSMLust")
+        if resp.status_code == 404:
+            raise FileNotFoundError(f"Video not found (HTTP 404): {url}")
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code} saat mengakses BDSMLust")
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+        soup = BeautifulSoup(resp.text, "html.parser")
 
-    title = ""
-    h1 = soup.find("h1")
-    if h1:
-        title = h1.get_text(strip=True)
-    if not title:
-        og_t = soup.find("meta", property="og:title")
-        if og_t and og_t.get("content"):
-            title = og_t.get("content").strip()
-    if not title and soup.title:
-        title = soup.title.get_text(strip=True)
-    title = html_mod.unescape(title or "BDSMLust Video")
-    title = _TITLE_SUFFIX_RE.sub("", title)
-    title = re.sub(r"^Watch\s+", "", title, flags=re.I).strip()
-    title = sanitize_filename(title, 100)
+        title = ""
+        h1 = soup.find("h1")
+        if h1:
+            title = h1.get_text(strip=True)
+        if not title:
+            og_t = soup.find("meta", property="og:title")
+            if og_t and og_t.get("content"):
+                title = og_t.get("content").strip()
+        if not title and soup.title:
+            title = soup.title.get_text(strip=True)
+        title = html_mod.unescape(title or "BDSMLust Video")
+        title = _TITLE_SUFFIX_RE.sub("", title)
+        title = re.sub(r"^Watch\s+", "", title, flags=re.I).strip()
+        title = sanitize_filename(title, 100)
 
-    duration = 0
-    dur_meta = soup.find("meta", attrs={"itemprop": "duration"})
-    if dur_meta and dur_meta.get("content"):
-        duration = _parse_iso8601_duration(dur_meta.get("content"))
-    if not duration:
-        m = re.search(r'"duration"\s*:\s*"(PT[^"]+)"', resp.text)
-        if m:
-            duration = _parse_iso8601_duration(m.group(1))
+        duration = 0
+        dur_meta = soup.find("meta", attrs={"itemprop": "duration"})
+        if dur_meta and dur_meta.get("content"):
+            duration = _parse_iso8601_duration(dur_meta.get("content"))
+        if not duration:
+            m = re.search(r'"duration"\s*:\s*"(PT[^"]+)"', resp.text)
+            if m:
+                duration = _parse_iso8601_duration(m.group(1))
 
-    thumbnail = ""
-    img_meta = soup.find("meta", property="og:image")
-    if img_meta and img_meta.get("content"):
-        thumbnail = img_meta.get("content").strip()
+        thumbnail = ""
+        img_meta = soup.find("meta", property="og:image")
+        if img_meta and img_meta.get("content"):
+            thumbnail = img_meta.get("content").strip()
 
-    width, height = 1280, 720
+        width, height = 1280, 720
 
-    iframe_srcs = []
-    for ifr in soup.find_all("iframe"):
-        src = ifr.get("data-src") or ifr.get("src") or ""
-        if src:
-            iframe_srcs.append(src)
+        iframe_srcs = []
+        for ifr in soup.find_all("iframe"):
+            src = ifr.get("data-src") or ifr.get("src") or ""
+            if src:
+                iframe_srcs.append(src)
 
-    download_url = ""
-    referer = url
-    embed_type = ""
+        download_url = ""
+        referer = url
+        embed_type = ""
 
-    for src in iframe_srcs:
-        low = src.lower()
-        if "bdsmstreak.com/embed/" in low:
-            info = _resolve_embed_streak(src, url, session)
-            download_url = info["download_url"]
-            referer = info["referer"]
-            embed_type = "bdsmstreak"
-            if info.get("poster") and not thumbnail:
-                thumbnail = info["poster"]
-            break
-        if "vid-bx.com/embed/" in low or "bdsmx.tube/embed/" in low:
-            info = _resolve_embed_bdsmx(src, url, session)
-            download_url = info["download_url"]
-            referer = info["referer"]
-            embed_type = "bdsmx"
-            break
-
-    if not download_url:
-        for video in soup.find_all("video"):
-            for source in video.find_all("source"):
-                s = source.get("src") or ""
-                if s and ".mp4" in s.lower():
-                    download_url = s
-                    referer = url
-                    embed_type = "direct"
-                    break
-            if download_url:
+        for src in iframe_srcs:
+            low = src.lower()
+            if "bdsmstreak.com/embed/" in low:
+                info = _resolve_embed_streak(src, url, session)
+                download_url = info["download_url"]
+                referer = info["referer"]
+                embed_type = "bdsmstreak"
+                if info.get("poster") and not thumbnail:
+                    thumbnail = info["poster"]
+                break
+            if "vid-bx.com/embed/" in low or "bdsmx.tube/embed/" in low:
+                info = _resolve_embed_bdsmx(src, url, session)
+                download_url = info["download_url"]
+                referer = info["referer"]
+                embed_type = "bdsmx"
                 break
 
-    if not download_url:
-        raise RuntimeError(
-            "No video embed found on this BDSMLust post. "
-            "The post may have been deleted or uses an unsupported host."
-        )
+        if not download_url:
+            for video in soup.find_all("video"):
+                for source in video.find_all("source"):
+                    s = source.get("src") or ""
+                    if s and ".mp4" in s.lower():
+                        download_url = s
+                        referer = url
+                        embed_type = "direct"
+                        break
+                if download_url:
+                    break
 
-    filesize = _probe_direct_size(download_url, referer, session)
+        if not download_url:
+            raise RuntimeError(
+                "No video embed found on this BDSMLust post. "
+                "The post may have been deleted or uses an unsupported host."
+            )
 
-    return {
-        "title": title,
-        "duration": duration,
-        "thumbnail": thumbnail,
-        "width": width,
-        "height": height,
-        "download_url": download_url,
-        "referer": referer,
-        "filesize": filesize,
-        "embed_type": embed_type,
-    }
+        filesize = _probe_direct_size(download_url, referer, session)
 
+        return {
+            "title": title,
+            "duration": duration,
+            "thumbnail": thumbnail,
+            "width": width,
+            "height": height,
+            "download_url": download_url,
+            "referer": referer,
+            "filesize": filesize,
+            "embed_type": embed_type,
+        }
 
 async def _download_aria2c(
     dl_url: str,
@@ -275,8 +273,7 @@ async def _download_aria2c(
     title: str,
     notify: bool,
 ) -> bool:
-    from handlers.dl.aria2 import _resolve_aria2
-    aria2 = _resolve_aria2()
+    aria2 = resolve_aria2()
     if not aria2:
         return False
 
@@ -299,6 +296,7 @@ async def _download_aria2c(
     cmd += [
         f"--dir={out_dir}",
         f"--out={out_file}",
+        "--",
         dl_url,
     ]
 
@@ -309,17 +307,20 @@ async def _download_aria2c(
     )
 
     stats = TransferStats(total_size)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    timeout = HTTP_TIMEOUT * 12
 
     async def _poll_progress():
         while proc.returncode is None:
+            if (loop.time() - started) > timeout:
+                proc.kill()
+                return
             if os.path.exists(out_path):
                 cur_size = os.path.getsize(out_path)
                 stats.sample(cur_size)
                 if cur_size > MAX_TG_SIZE:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                    proc.kill()
                     raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
                 if notify and status_msg_id:
                     await stats.emit(
@@ -341,7 +342,8 @@ async def _download_aria2c(
         await poll_task
     except asyncio.CancelledError:
         pass
-
+    if (loop.time() - started) > timeout and proc.returncode != 0:
+        raise RuntimeError(f"aria2c timeout after {timeout}s")
     if proc.returncode != 0 or not os.path.exists(out_path):
         err = (stderr_b or b"").decode("utf-8", errors="ignore").strip()
         log.warning("BDSMLust aria2c failed | code=%s err=%s", proc.returncode, err[:200])
@@ -417,7 +419,9 @@ async def download_video(
             timeout=HTTP_TIMEOUT,
         )
         if resp.status_code not in (200, 206):
-            raise RuntimeError(f"HTTP {resp.status_code} saat mengunduh video BDSMLust.")
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP {code} saat mengunduh video BDSMLust.")
         return resp
 
     resp = await asyncio.to_thread(_get)
@@ -437,17 +441,17 @@ async def download_video(
     stats = TransferStats(total)
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 512):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                stats.sample(stats.downloaded + len(chunk))
-                if stats.downloaded > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
-        resp.close()
-
+        try:
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 512):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    stats.sample(stats.downloaded + len(chunk))
+                    if stats.downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            resp.close()
     if notify and status_msg_id:
         await stats.emit(
             bot=bot,

@@ -36,8 +36,8 @@ def http_get(url: str) -> str:
     finally:
         try:
             sess.close()
-        except Exception:
-            pass
+        except Exception as e:
+            log.debug("Drakor.id session close failed | err=%r", e)
 
 
 def slug_from_url(url: str) -> str:

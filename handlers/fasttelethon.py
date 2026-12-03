@@ -19,7 +19,7 @@ async def fasttelethon_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not msg or not user:
         return
-    if user.id not in OWNER_ID:
+    if int(user.id) not in OWNER_ID:
         return
     args = context.args or []
     if not args:

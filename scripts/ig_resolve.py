@@ -1,4 +1,4 @@
-
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -52,10 +52,8 @@ def main() -> int:
 
     targets = [a for a in sys.argv[1:] if not a.startswith("-")]
     if not targets:
-        print(__doc__)
+        print("Usage: venv/bin/python scripts/ig_resolve.py <url_or_shortcode> [...]")
         return 1
-
-    import importlib.util
 
     if importlib.util.find_spec("instagrapi") is None:
         print("instagrapi is not installed. Run: venv/bin/pip install instagrapi")

@@ -8,8 +8,6 @@ UA = (
 HTTP_TIMEOUT = int(os.getenv("HEAVYR_HTTP_TIMEOUT", "30"))
 HTTP_ATTEMPTS = int(os.getenv("HEAVYR_HTTP_ATTEMPTS", "3"))
 
-HEAVYR_HOSTS = ("heavy-r.com", "www.heavy-r.com", "embed.heavy-r.com")
-
 HEAVYR_EMBED_ORIGIN = "https://embed.heavy-r.com"
 
 HEAVYR_REFERER = "https://www.heavy-r.com/"

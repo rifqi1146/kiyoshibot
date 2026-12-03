@@ -202,6 +202,58 @@ def schedule_polling_job(app, short_id: str, chat_id: int, message_id: int, user
     )
 
 
+async def _update_provisioning_message(context: ContextTypes.DEFAULT_TYPE, inv: dict, short_id: str):
+    if not inv.get("message_id"):
+        return
+    try:
+        _, plain = render.provisioning_content(inv)
+        if inv.get("has_photo"):
+            await context.bot.edit_message_caption(
+                chat_id=inv["chat_id"],
+                message_id=inv["message_id"],
+                caption=plain,
+                parse_mode="HTML",
+                reply_markup=None,
+            )
+        else:
+            await context.bot.edit_message_text(
+                chat_id=inv["chat_id"],
+                message_id=inv["message_id"],
+                text=plain,
+                parse_mode="HTML",
+                reply_markup=None,
+            )
+    except Exception as e:
+        log.debug("Provisioning caption edit failed | short_id=%s err=%r", short_id, e)
+
+
+async def _notify_provision_failure(context: ContextTypes.DEFAULT_TYPE, inv: dict, short_id: str, err: Exception):
+    log.error("Provisioning failed | short_id=%s err=%r", short_id, err)
+    vps_db.log_audit(None, "PROVISION_FAILED", inv.get("user_id"), f"short_id={short_id} err={err}")
+    await notify_owner(context.bot, inv, "failed", Reason=f"Provisioning failed: {err}")
+    try:
+        await notify.notify_owner_failure(context.bot, inv, str(err))
+    except Exception as notify_err:
+        log.warning("Owner failure notice failed | short_id=%s err=%r", short_id, notify_err)
+    try:
+        vps_db.set_invoice_status(short_id, "PAID")
+    except Exception:
+        pass
+    try:
+        await context.bot.send_message(
+            chat_id=inv["chat_id"],
+            text=(
+                "<b>⚠️ Automatic Provisioning Failed</b>\n\n"
+                f"Your payment has been recorded (Ref: <code>{inv['trx_id']}</code>). "
+                "Our team will activate your server manually. "
+                "Please contact support with this reference number."
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
 async def provision_instance_for_invoice(context: ContextTypes.DEFAULT_TYPE, inv: dict) -> dict | None:
     short_id = inv["short_id"]
     if is_provisioning(short_id):
@@ -220,38 +272,16 @@ async def provision_instance_for_invoice(context: ContextTypes.DEFAULT_TYPE, inv
             log.error("Invalid tier or os in invoice | short_id=%s tier=%s os=%s", short_id, inv["tier"], inv["os_image"])
             return None
 
-        if inv.get("message_id"):
-            try:
-                rich, plain = render.provisioning_content(inv)
-                if inv.get("has_photo"):
-                    await context.bot.edit_message_caption(
-                        chat_id=inv["chat_id"],
-                        message_id=inv["message_id"],
-                        caption=plain,
-                        parse_mode="HTML",
-                        reply_markup=None,
-                    )
-                else:
-                    await context.bot.edit_message_text(
-                        chat_id=inv["chat_id"],
-                        message_id=inv["message_id"],
-                        text=plain,
-                        parse_mode="HTML",
-                        reply_markup=None,
-                    )
-            except Exception as e:
-                log.debug("Provisioning caption edit failed | short_id=%s err=%r", short_id, e)
+        await _update_provisioning_message(context, inv, short_id)
 
         region = inv.get("region") or DEFAULT_REGION
         vps_id = vps_db.next_vps_id(inv["user_id"])
-        tag_name = vps_id
-
         res, password = await aws.launch_vps(
             region=region,
             os_id=o["id"],
             instance_type=t["instance_type"],
             disk_gb=t["disk_gb"],
-            tag_name=tag_name,
+            tag_name=vps_id,
             account=inv.get("account"),
         )
 
@@ -260,14 +290,10 @@ async def provision_instance_for_invoice(context: ContextTypes.DEFAULT_TYPE, inv
         ip = await aws.wait_for_public_ip(
             instance_id, region=region, max_attempts=25, delay=3.0, account=account_used
         )
-
         if ip:
             await aws.wait_for_ssh(ip, max_wait_sec=180, interval=5.0)
 
         now = time.time()
-        expires_at = now + (int(inv["days"]) * 86400)
-        warranty_until = now + (WARRANTY_DAYS * 86400)
-
         inst = vps_db.save_instance(
             vps_id=vps_id,
             user_id=inv["user_id"],
@@ -284,8 +310,8 @@ async def provision_instance_for_invoice(context: ContextTypes.DEFAULT_TYPE, inv
             account=account_used,
             sg_id=res.get("sg_id"),
             created_at=now,
-            expires_at=expires_at,
-            warranty_until=warranty_until,
+            expires_at=now + (int(inv["days"]) * 86400),
+            warranty_until=now + (WARRANTY_DAYS * 86400),
         )
         vps_db.mark_invoice_paid(short_id, vps_id=vps_id)
         vps_db.log_audit(
@@ -317,30 +343,7 @@ async def provision_instance_for_invoice(context: ContextTypes.DEFAULT_TYPE, inv
 
         return inst
     except Exception as e:
-        log.error("Provisioning failed | short_id=%s err=%r", short_id, e)
-        vps_db.log_audit(None, "PROVISION_FAILED", inv.get("user_id"), f"short_id={short_id} err={e}")
-        await notify_owner(context.bot, inv, "failed", Reason=f"Provisioning failed: {e}")
-        try:
-            await notify.notify_owner_failure(context.bot, inv, str(e))
-        except Exception as notify_err:
-            log.warning("Owner failure notice failed | short_id=%s err=%r", short_id, notify_err)
-        try:
-            vps_db.set_invoice_status(short_id, "PAID")
-        except Exception:
-            pass
-        try:
-            await context.bot.send_message(
-                chat_id=inv["chat_id"],
-                text=(
-                    "<b>⚠️ Automatic Provisioning Failed</b>\n\n"
-                    f"Your payment has been recorded (Ref: <code>{inv['trx_id']}</code>). "
-                    "Our team will activate your server manually. "
-                    "Please contact support with this reference number."
-                ),
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
+        await _notify_provision_failure(context, inv, short_id, e)
         return None
     finally:
         clear_provisioning(short_id)
@@ -409,7 +412,7 @@ async def poll_payment_job(context: ContextTypes.DEFAULT_TYPE):
 
         try:
             rem = int(fresh["deadline"] - now)
-            rich, plain = render.invoice_content(fresh, status="PENDING", remaining=rem)
+            _, plain = render.invoice_content(fresh, status="PENDING", remaining=rem)
             await context.bot.edit_message_caption(
                 chat_id=fresh["chat_id"],
                 message_id=fresh["message_id"],

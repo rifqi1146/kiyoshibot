@@ -1,4 +1,3 @@
-
 import re
 
 _CMD_TOKEN_RE = re.compile(r"`(/[a-z0-9_]+)(?:\s[^`]*)?`", re.IGNORECASE)

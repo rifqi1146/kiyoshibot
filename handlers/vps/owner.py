@@ -269,10 +269,6 @@ async def _grant_clear(note):
     return None
 
 
-async def _grant_fail(note):
-    return None
-
-
 async def _grant_edit(q, key, rich, plain, keyboard):
     store = render.GRANT_STATE[key]
     store["touched"] = time.time()
@@ -452,44 +448,8 @@ async def grant_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
 
-async def _grant_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if not q or not q.data:
-        return
-    parts = [p for p in q.data.split(":") if p]
-    if len(parts) < 2 or parts[0] != OWNER_PREFIX:
-        log.warning("Grant callback ignored | wrong prefix data=%r", q.data)
-        return
-    action = parts[1]
-
-    if action == "noop":
-        return await _answer(q)
-
-    key = await _grant_scope(q)
-    if key is None:
-        log.warning(
-            "Grant callback rejected | action=%s data=%s user=%s",
-            action, q.data, getattr(q.from_user, "id", None),
-        )
-        return
-    store = render.GRANT_STATE[key]
-    log.info(
-        "Grant callback | action=%s data=%s user=%s chat=%s",
-        action, q.data, getattr(q.from_user, "id", None), getattr(q.message, "chat_id", None),
-    )
-
-    if action == "gcancel":
-        render.GRANT_STATE.pop(key, None)
-        await _answer(q, "Grant cancelled.")
-        return await _edit_store(
-            {"message": q.message, "owner_id": q.from_user.id},
-            *render.grant_closed_content(),
-            None,
-        )
-
-    await _answer(q, NOTICE_LOADING)
+async def _handle_grant_step(context: ContextTypes.DEFAULT_TYPE, q, key, store: dict, action: str, parts: list[str]):
     target_id = int(store["target_id"])
-
     if action == "gtier":
         if len(parts) >= 4 and parts[3] in GRANT_TIERS:
             store["tier"] = parts[3]
@@ -531,8 +491,7 @@ async def _grant_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "gregion":
         if len(parts) < 6:
             return
-        days = int(parts[4])
-        page = int(parts[5])
+        days, page = int(parts[4]), int(parts[5])
         store["days"] = days
         note = await _grant_notice(q.message)
         try:
@@ -548,8 +507,7 @@ async def _grant_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "gos":
         if len(parts) < 6:
             return
-        days = int(parts[4])
-        region = parts[5]
+        days, region = int(parts[4]), parts[5]
         page = int(parts[6]) if len(parts) > 6 else 0
         store["days"] = days
         store["region"] = region
@@ -570,9 +528,7 @@ async def _grant_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "ggo":
         if len(parts) < 7:
             return
-        days = int(parts[4])
-        region = parts[5]
-        os_id = parts[6]
+        days, region, os_id = int(parts[4]), parts[5], parts[6]
         store["days"] = days
         store["region"] = region
         store["os"] = os_id
@@ -594,6 +550,45 @@ async def _grant_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     log.warning("Grant action unknown | action=%s data=%s", action, q.data)
     return None
+
+
+async def _grant_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q or not q.data:
+        return
+    parts = [p for p in q.data.split(":") if p]
+    if len(parts) < 2 or parts[0] != OWNER_PREFIX:
+        log.warning("Grant callback ignored | wrong prefix data=%r", q.data)
+        return
+    action = parts[1]
+
+    if action == "noop":
+        return await _answer(q)
+
+    key = await _grant_scope(q)
+    if key is None:
+        log.warning(
+            "Grant callback rejected | action=%s data=%s user=%s",
+            action, q.data, getattr(q.from_user, "id", None),
+        )
+        return
+    store = render.GRANT_STATE[key]
+    log.info(
+        "Grant callback | action=%s data=%s user=%s chat=%s",
+        action, q.data, getattr(q.from_user, "id", None), getattr(q.message, "chat_id", None),
+    )
+
+    if action == "gcancel":
+        render.GRANT_STATE.pop(key, None)
+        await _answer(q, "Grant cancelled.")
+        return await _edit_store(
+            {"message": q.message, "owner_id": q.from_user.id},
+            *render.grant_closed_content(),
+            None,
+        )
+
+    await _answer(q, NOTICE_LOADING)
+    return await _handle_grant_step(context, q, key, store, action, parts)
 
 
 async def vpsgrant_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):

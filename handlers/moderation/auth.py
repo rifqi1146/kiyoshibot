@@ -10,7 +10,7 @@ log = logging.getLogger(__name__)
 
 
 def is_owner(user_id: int | None) -> bool:
-    return bool(user_id and user_id in OWNER_ID)
+    return bool(user_id is not None and int(user_id) in OWNER_ID)
 
 
 async def is_admin_or_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:

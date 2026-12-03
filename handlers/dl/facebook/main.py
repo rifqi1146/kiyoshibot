@@ -1,23 +1,31 @@
+import asyncio
+import base64
+import json
+import logging
 import os
 import re
-import json
 import uuid
-import asyncio
-import aiohttp
+from html import escape as _esc, unescape as _html_unescape
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
+
 import aiofiles
-import logging
-from html import unescape as _html_unescape
-from urllib.parse import urlparse, parse_qs, parse_qsl, urlencode, unquote, urljoin, urlsplit, urlunsplit
+import aiohttp
+from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
+from handlers.dl.proc import DEVNULL, PIPE, resolve_aria2, spawn_process
+from handlers.dl.progress import TransferStats, edit_status
+from handlers.dl.utils import (
+    FileSizeLimitExceeded,
+    check_media_size_limit,
+    fix_surrogates,
+    host_from_url,
+    host_matches_domain,
+)
 from utils.http import get_http_session
-from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
-from handlers.dl.utils import check_media_size_limit, FileSizeLimitExceeded
-from handlers.dl.progress import edit_status, TransferStats
+
 try:
     from handlers.dl.constants import BASE_DIR
 except Exception:
     BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from handlers.dl.proc import spawn_process, DEVNULL, PIPE, resolve_aria2
-
 log = logging.getLogger(__name__)
 
 COOKIES_PATH = os.path.abspath(os.path.join(BASE_DIR, "..", "..", "data", "cookies.txt"))
@@ -58,8 +66,6 @@ SD_URL_PATTERN = re.compile(r'"progressive_url"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"
 BROWSER_NATIVE_HD_URL_PATTERN = re.compile(r'"browser_native_hd_url"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', re.S)
 BROWSER_NATIVE_SD_URL_PATTERN = re.compile(r'"browser_native_sd_url"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', re.S)
 OG_TITLE_RE = re.compile(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', re.I)
-TWITTER_TITLE_RE = re.compile(r'<meta[^>]+name=["\']twitter:title["\'][^>]+content=["\']([^"\']+)["\']', re.I)
-TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 
 FACEBOOK_COOKIE_DOMAINS = (
     "facebook.com",
@@ -85,15 +91,12 @@ FACEBOOK_COOKIE_NAMES = {
     "wl_cbv",
 }
 
-def is_facebook_url(url: str) -> bool:
-    text = (url or "").strip()
-    if not text:
-        return False
-    host = (urlparse(text).hostname or "").lower()
-    if "facebook.com" in host or host in {"fb.watch", "fb.com", "www.fb.com"}:
-        return True
-    return "facebook.com/" in text.lower() or "fb.watch/" in text.lower()
+_FACEBOOK_DOMAINS = ("facebook.com", "fb.watch", "fb.com")
 
+
+def is_facebook_url(url: str) -> bool:
+    host = host_from_url(url)
+    return any(host_matches_domain(host, d) for d in _FACEBOOK_DOMAINS)
 def _dbg(msg: str, *args):
     if DEBUG_FACEBOOK:
         log.warning("FBDBG | " + msg, *args)
@@ -314,7 +317,6 @@ def _unescape_unicode(text: str) -> str:
                 pass
         out.append(text[i])
         i += 1
-    from handlers.dl.utils import fix_surrogates
     return fix_surrogates("".join(out))
 
 def _unescape_facebook_url(text: str) -> str:
@@ -556,18 +558,6 @@ def _extract_mixed_media(text: str) -> dict:
     
     return {"videos": [], "photos": []}
 
-def _upgrade_image_url(url: str) -> str:
-    text = (url or "").strip()
-    if not text:
-        return text
-    parts = urlsplit(text)
-    if not parts.query:
-        return text
-    pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "ctp"]
-    if len(pairs) == len(parse_qsl(parts.query, keep_blank_values=True)):
-        return text
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(pairs), parts.fragment))
-
 
 
 def _strip_cover_crop(url: str) -> str:
@@ -628,7 +618,6 @@ def _fix_image_ext(path: str) -> str:
         return path
 
 def _extract_video_duration_from_url(url: str) -> int:
-    import base64
     if not url:
         return -1
     m = re.search(r'[?&]efg=([^&]+)', url)
@@ -738,7 +727,7 @@ async def _probe_total_bytes(session, url: str, headers: dict | None = None) -> 
         pass
     return 0
 
-async def _aria2c_download_with_progress(session, media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None, known_total: int = 0):
+async def _aria2c_download_with_progress(session, media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None, known_total: int = 0, timeout: float = 600.0):
     aria2 = resolve_aria2()
     if not aria2:
         raise RuntimeError("aria2c not found in PATH")
@@ -750,12 +739,18 @@ async def _aria2c_download_with_progress(session, media_url: str, out_path: str,
     for k, v in (headers or {}).items():
         if v:
             cmd.extend(["--header", f"{k}: {v}"])
-    cmd.append(media_url)
+    cmd.extend(["--", media_url])
     _dbg("aria2c start | out=%s url=%s", out_path, _clip(media_url, 200))
     proc = await spawn_process(*cmd, stdout=DEVNULL, stderr=PIPE)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     stats = TransferStats(total)
     progress_bot = None if (total and total < FACEBOOK_PROGRESS_MIN_BYTES) else bot
     while proc.returncode is None:
+        if timeout and (loop.time() - started) > timeout:
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError(f"aria2c timeout after {timeout}s")
         await asyncio.sleep(FACEBOOK_ARIA2_POLL)
         if not os.path.exists(out_path):
             continue
@@ -766,10 +761,8 @@ async def _aria2c_download_with_progress(session, media_url: str, out_path: str,
         if downloaded <= 0:
             continue
         if downloaded > MAX_TG_SIZE:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            proc.kill()
+            await proc.wait()
             raise FileSizeLimitExceeded("Facebook video exceeds 2GB limit. Download canceled.")
         await stats.update(downloaded, progress_bot, chat_id, status_msg_id, title_text, kind="Facebook download", label=os.path.basename(out_path), log_interval=2.5, edit_interval=5.0)
     _, stderr = await proc.communicate()
@@ -779,7 +772,6 @@ async def _aria2c_download_with_progress(session, media_url: str, out_path: str,
         raise RuntimeError(err or f"aria2c exited with code {proc.returncode}")
     stats.log_done("Facebook download", label=os.path.basename(out_path), size=os.path.getsize(out_path))
     _dbg("aria2c success | out=%s", out_path)
-
 async def _aiohttp_download_with_progress(session, media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None):
     _dbg("aiohttp download start | out=%s url=%s", out_path, _clip(media_url, 200))
     async with session.get(media_url, headers=headers, timeout=aiohttp.ClientTimeout(total=600), allow_redirects=True) as r:
@@ -855,9 +847,7 @@ def _video_urls_complete(buf: bytearray, content_id: str) -> bool:
         return False
     if content_id and content_id.encode() not in buf:
         return False
-    if b'"all_subattachments"' in buf:
-        return False
-    return True
+    return b'"all_subattachments"' not in buf
 
 
 async def _fetch_page_html(content_url: str, content_id: str, use_cookies: bool = False, early_exit_video: bool = False) -> tuple[int, str, bytes]:
@@ -1170,30 +1160,30 @@ def _alternate_video_urls(content_url: str, content_id: str) -> list[str]:
         urls.append(f"https://www.facebook.com/reel/{content_id}")
     return urls
 
-async def facebook_scrape_download(raw_url:str,fmt_key:str,bot,chat_id,status_msg_id,format_id:str|None=None,has_audio:bool=False,metadata_ready:bool=False):
+async def facebook_scrape_download(raw_url: str, fmt_key: str, bot, chat_id, status_msg_id, format_id: str | None = None, has_audio: bool = False, metadata_ready: bool = False):
     if not metadata_ready:
-        await _safe_edit_status(bot,chat_id,status_msg_id,"<b>Scraping Facebook post...</b>")
-    _dbg("facebook init | BASE_DIR=%s COOKIES_PATH=%s exists=%s",BASE_DIR,COOKIES_PATH,os.path.exists(COOKIES_PATH))
-    _dbg("facebook scrape start | raw_url=%s fmt_key=%s",raw_url,fmt_key)
-    content_url=(raw_url or "").strip()
-    is_share=bool(SHARE_RE.search(content_url))
-    _dbg("share url detected=%s | url=%s",is_share,content_url)
+        await _safe_edit_status(bot, chat_id, status_msg_id, "<b>Scraping Facebook post...</b>")
+    _dbg("facebook init | BASE_DIR=%s COOKIES_PATH=%s exists=%s", BASE_DIR, COOKIES_PATH, os.path.exists(COOKIES_PATH))
+    _dbg("facebook scrape start | raw_url=%s fmt_key=%s", raw_url, fmt_key)
+    content_url = (raw_url or "").strip()
+    is_share = bool(SHARE_RE.search(content_url))
+    _dbg("share url detected=%s | url=%s", is_share, content_url)
     if is_share:
-        content_url=await _follow_share_redirect(content_url)
-    content_url=_resolve_canonical_fb_url(content_url)
-    content_id=_extract_content_id(content_url)
+        content_url = await _follow_share_redirect(content_url)
+    content_url = _resolve_canonical_fb_url(content_url)
+    content_id = _extract_content_id(content_url)
     if not content_id:
         _dbg("no content_id extracted from url, proceeding to fetch page directly | url=%s", content_url)
-    _dbg("before _fetch_page_html (cookieless) | content_url=%s content_id=%s",content_url,content_id)
-    video_only_page=bool(re.search(r"/(?:reel|watch|videos?)/", content_url)) or "?v=" in content_url
-    status,final_url,body=await _fetch_page_html(content_url,content_id,use_cookies=False,early_exit_video=video_only_page)
-    if status!=200 or not body or "/login" in str(final_url):
-        _dbg("cookieless fetch failed | status=%s body_len=%s login=%s, retry with cookies",status,len(body or b""),"/login" in str(final_url))
-        status,final_url,body=await _fetch_page_html(content_url,content_id,use_cookies=True,early_exit_video=video_only_page)
-    if status!=200 or not body:
+    _dbg("before _fetch_page_html (cookieless) | content_url=%s content_id=%s", content_url, content_id)
+    video_only_page = bool(re.search(r"/(?:reel|watch|videos?)/", content_url)) or "?v=" in content_url
+    status, final_url, body = await _fetch_page_html(content_url, content_id, use_cookies=False, early_exit_video=video_only_page)
+    if status != 200 or not body or "/login" in str(final_url):
+        _dbg("cookieless fetch failed | status=%s body_len=%s login=%s, retry with cookies", status, len(body or b""), "/login" in str(final_url))
+        status, final_url, body = await _fetch_page_html(content_url, content_id, use_cookies=True, early_exit_video=video_only_page)
+    if status != 200 or not body:
         _write_debug_file("facebook_http_error", body or b"")
         raise RuntimeError(f"failed to get page: HTTP {status}")
-    body_text=body.decode("utf-8",errors="ignore")
+    body_text = body.decode("utf-8", errors="ignore")
     if not VIDEO_SIGNAL_RE.search(body_text):
         for alt_url in _alternate_video_urls(content_url, content_id):
             _dbg("no video signal, trying alternate url | alt=%s", alt_url)
@@ -1209,7 +1199,7 @@ async def facebook_scrape_download(raw_url:str,fmt_key:str,bot,chat_id,status_ms
         attachments = _extract_attachment_photos(body_text)
         if attachments and not video_only_page and '"__typename":"Video"' not in body_text:
             _dbg("photo attachments found, skipping graphql fallback | count=%s", len(attachments))
-            return await _scrape_photo_post(body,body_text,bot,chat_id,status_msg_id,attachment_photos=attachments)
+            return await _scrape_photo_post(body, body_text, bot, chat_id, status_msg_id, attachment_photos=attachments)
         graph = await _graphql_video_data(content_id, page_text=body_text)
         if graph.get("hd_url") or graph.get("sd_url"):
             video_data = {
@@ -1219,17 +1209,17 @@ async def facebook_scrape_download(raw_url:str,fmt_key:str,bot,chat_id,status_ms
             }
             _dbg("video from graphql fallback | hd=%s sd=%s", bool(video_data["hd_url"]), bool(video_data["sd_url"]))
         else:
-            return await _scrape_photo_post(body,body_text,bot,chat_id,status_msg_id,attachment_photos=attachments)
+            return await _scrape_photo_post(body, body_text, bot, chat_id, status_msg_id, attachment_photos=attachments)
     else:
         _dbg("video signal found, parse video from fetched body")
-        video_data=None
+        video_data = None
         try:
-            video_data=_parse_video_from_body(body,content_id)
+            video_data = _parse_video_from_body(body, content_id)
         except RuntimeError as e:
-            _dbg("parse video from cookieless body failed | err=%r",e)
+            _dbg("parse video from cookieless body failed | err=%r", e)
         if not video_data or not (video_data.get("hd_url") or video_data.get("sd_url")):
             _dbg("no video urls in cookieless body, retry with cookies")
-            video_data=await _get_video_data(content_url,content_id)
+            video_data = await _get_video_data(content_url, content_id)
         if not video_data or not (video_data.get("hd_url") or video_data.get("sd_url")):
             _dbg("no video urls after cookie retry, trying graphql")
             graph = await _graphql_video_data(content_id, page_text=body_text)
@@ -1239,11 +1229,11 @@ async def facebook_scrape_download(raw_url:str,fmt_key:str,bot,chat_id,status_ms
                     "sd_url": graph.get("sd_url") or "",
                     "title": graph.get("title") or (video_data or {}).get("title") or "",
                 }
-    _dbg("video data parsed | hd=%s sd=%s",bool(video_data.get("hd_url")),bool(video_data.get("sd_url")))
-    video_url=video_data.get("hd_url") or video_data.get("sd_url")
-    _dbg("video url selected | exists=%s",bool(video_url))
+    _dbg("video data parsed | hd=%s sd=%s", bool(video_data.get("hd_url")), bool(video_data.get("sd_url")))
+    video_url = video_data.get("hd_url") or video_data.get("sd_url")
+    _dbg("video url selected | exists=%s", bool(video_url))
     if not video_url:
-        _dbg("video url empty after parse | content_url=%s content_id=%s",content_url,content_id)
+        _dbg("video url empty after parse | content_url=%s content_id=%s", content_url, content_id)
         raise RuntimeError("This Facebook video is private, deleted, or requires login. No playable source was found.")
     duration = _extract_video_duration_from_url(video_url)
     _dbg("video duration check | duration_s=%s", duration)
@@ -1257,34 +1247,34 @@ async def facebook_scrape_download(raw_url:str,fmt_key:str,bot,chat_id,status_ms
         if has_photos or all_photos:
             return await _scrape_photo_post(body, body_text, bot, chat_id, status_msg_id)
         raise RuntimeError("video has invalid duration and no photo found in post")
-    
+
     mixed_media = _extract_mixed_media(body_text)
     has_photos = bool(mixed_media.get("photos"))
     _dbg("mixed media check | videos=%s photos=%s", len(mixed_media.get("videos", [])), len(mixed_media.get("photos", [])))
-    title=(video_data.get("title") or "Facebook Video").strip() or "Facebook Video"
-    _dbg("fb title selected | title=%s",_clip(title,200))
-    os.makedirs(TMP_DIR,exist_ok=True)
-    out_path=f"{TMP_DIR}/{uuid.uuid4().hex}.mp4"
-    session=await get_http_session()
-    headers=_build_headers(_normalize_content_url(content_url,content_id))
-    _dbg("download chosen url | url=%s out=%s",_clip(video_url,200),out_path)
-    thumb_task=asyncio.create_task(_fetch_fb_thumb(_extract_og_image(body_text)))
-    await _download_with_best_engine(session,video_url,out_path,bot,chat_id,status_msg_id,"Downloading Facebook video...",headers=headers)
-    if not os.path.exists(out_path) or os.path.getsize(out_path)<=0:
+    title = (video_data.get("title") or "Facebook Video").strip() or "Facebook Video"
+    _dbg("fb title selected | title=%s", _clip(title, 200))
+    os.makedirs(TMP_DIR, exist_ok=True)
+    out_path = f"{TMP_DIR}/{uuid.uuid4().hex}.mp4"
+    session = await get_http_session()
+    headers = _build_headers(_normalize_content_url(content_url, content_id))
+    _dbg("download chosen url | url=%s out=%s", _clip(video_url, 200), out_path)
+    thumb_task = asyncio.create_task(_fetch_fb_thumb(_extract_og_image(body_text)))
+    await _download_with_best_engine(session, video_url, out_path, bot, chat_id, status_msg_id, "Downloading Facebook video...", headers=headers)
+    if not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
         thumb_task.cancel()
         raise RuntimeError("Facebook download output empty")
-    _dbg("facebook scrape download video done | out=%s",out_path)
+    _dbg("facebook scrape download video done | out=%s", out_path)
     try:
-        thumb_path=await thumb_task
+        thumb_path = await thumb_task
     except Exception as e:
-        _dbg("facebook cover thumb failed | err=%r",e)
-        thumb_path=None
+        _dbg("facebook cover thumb failed | err=%r", e)
+        thumb_path = None
 
     if has_photos:
         _dbg("mixed content: downloading photos | count=%s", len(mixed_media["photos"]))
-        photo_urls=[p["url"] for p in mixed_media["photos"] if p.get("url")]
+        photo_urls = [p["url"] for p in mixed_media["photos"] if p.get("url")]
         try:
-            photo_paths=await _download_fb_photos_parallel(session,photo_urls,bot,chat_id,status_msg_id)
+            photo_paths = await _download_fb_photos_parallel(session, photo_urls, bot, chat_id, status_msg_id)
         except Exception as e:
             _dbg("mixed content photo download failed | err=%r", e)
             try:
@@ -1298,55 +1288,56 @@ async def facebook_scrape_download(raw_url:str,fmt_key:str,bot,chat_id,status_ms
         items.extend([{"path": p, "type": "photo"} for p in photo_paths])
         return {"items": items, "title": title, "source": "Facebook"}
 
-    result={"path":out_path,"title":title,"source":"Facebook"}
+    result = {"path": out_path, "title": title, "source": "Facebook"}
     if thumb_path:
-        result["thumb"]=thumb_path
+        result["thumb"] = thumb_path
     return result
 
-async def _scrape_photo_post(body:bytes,body_text:str,bot,chat_id,status_msg_id,attachment_photos:list[dict]|None=None):
-    attachment_photos=attachment_photos if attachment_photos is not None else _extract_attachment_photos(body_text)
-    photo_urls=_collect_photo_urls(body_text,attachment_photos)
-    caption=_extract_post_caption(body_text)
-    fallback_title=_extract_title_from_html(body,"Facebook Photo")
+
+async def _scrape_photo_post(body: bytes, body_text: str, bot, chat_id, status_msg_id, attachment_photos: list[dict] | None = None):
+    attachment_photos = attachment_photos if attachment_photos is not None else _extract_attachment_photos(body_text)
+    photo_urls = _collect_photo_urls(body_text, attachment_photos)
+    caption = _extract_post_caption(body_text)
+    fallback_title = _extract_title_from_html(body, "Facebook Photo")
     if not caption:
-        caption=fallback_title
-    caption_is_real=bool(caption) and not _is_bad_fb_title(caption) and caption.strip().lower() not in {
-        "facebook photo","facebook video","facebook","login","log in","facebook login","watch","reel"
+        caption = fallback_title
+    caption_is_real = bool(caption) and not _is_bad_fb_title(caption) and caption.strip().lower() not in {
+        "facebook photo", "facebook video", "facebook", "login", "log in", "facebook login", "watch", "reel",
     }
-    _dbg("photo post parsed | photos=%s caption_len=%s caption_real=%s",len(photo_urls),len(caption or ""),caption_is_real)
+    _dbg("photo post parsed | photos=%s caption_len=%s caption_real=%s", len(photo_urls), len(caption or ""), caption_is_real)
     if not photo_urls:
         if caption_is_real and bot is not None and chat_id is not None:
-            safe_caption=(caption or "").strip()
-            if len(safe_caption)>3500:
-                safe_caption=safe_caption[:3497].rstrip()+"..."
+            safe_caption = (caption or "").strip()
+            if len(safe_caption) > 3500:
+                safe_caption = safe_caption[:3497].rstrip() + "..."
             try:
-                from html import escape as _esc
-                bot_name=""
+                bot_name = ""
                 try:
-                    me=await bot.get_me()
-                    bot_name=getattr(me,"first_name",None) or ""
+                    me = await bot.get_me()
+                    bot_name = getattr(me, "first_name", None) or ""
                 except Exception:
-                    bot_name=""
-                suffix=f"\n\n🪄 <i>Powered by {_esc(bot_name or 'Bot')}</i>"
-                await bot.send_message(chat_id=chat_id,text=f"<blockquote expandable>📝 {_esc(safe_caption)}</blockquote>{suffix}",parse_mode="HTML",disable_web_page_preview=True)
+                    bot_name = ""
+                suffix = f"\n\n🪄 <i>Powered by {_esc(bot_name or 'Bot')}</i>"
+                await bot.send_message(chat_id=chat_id, text=f"<blockquote expandable>📝 {_esc(safe_caption)}</blockquote>{suffix}", parse_mode="HTML", disable_web_page_preview=True)
                 if status_msg_id:
                     try:
-                        await bot.delete_message(chat_id=chat_id,message_id=status_msg_id)
+                        await bot.delete_message(chat_id=chat_id, message_id=status_msg_id)
                     except Exception:
                         pass
-                return {"handled":True}
+                return {"handled": True}
             except Exception as e:
-                log.warning("Facebook text post send failed | err=%r",e)
+                log.warning("Facebook text post send failed | err=%r", e)
         raise RuntimeError("This Facebook post is private, deleted, or requires login. No media could be extracted.")
-    os.makedirs(TMP_DIR,exist_ok=True)
-    session=await get_http_session()
-    downloaded=await _download_fb_photos_parallel(session,photo_urls,bot,chat_id,status_msg_id)
-    _dbg("photo post download done | ok=%s/%s",len(downloaded),len(photo_urls))
-    if len(downloaded)==1:
-        return {"path":downloaded[0],"title":caption or "Facebook Photo","source":"Facebook"}
-    return {"items":[{"path":p,"type":"photo"} for p in downloaded],"title":caption or "Facebook Photo","source":"Facebook"}
+    os.makedirs(TMP_DIR, exist_ok=True)
+    session = await get_http_session()
+    downloaded = await _download_fb_photos_parallel(session, photo_urls, bot, chat_id, status_msg_id)
+    _dbg("photo post download done | ok=%s/%s", len(downloaded), len(photo_urls))
+    if len(downloaded) == 1:
+        return {"path": downloaded[0], "title": caption or "Facebook Photo", "source": "Facebook"}
+    return {"items": [{"path": p, "type": "photo"} for p in downloaded], "title": caption or "Facebook Photo", "source": "Facebook"}
 
-async def facebook_download(raw_url:str,fmt_key:str,bot,chat_id,status_msg_id,format_id:str|None=None,has_audio:bool=False,metadata_ready:bool=False):
+
+async def facebook_download(raw_url: str, fmt_key: str, bot, chat_id, status_msg_id, format_id: str | None = None, has_audio: bool = False, metadata_ready: bool = False):
     return await facebook_scrape_download(
         raw_url=raw_url,
         fmt_key=fmt_key,

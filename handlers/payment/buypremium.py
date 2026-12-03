@@ -369,6 +369,50 @@ async def _resend_invoice(context: ContextTypes.DEFAULT_TYPE, chat_id: int, inv:
         return None
 
 
+
+async def _send_buypremium_invoice(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    status_msg,
+    data: dict,
+    caption: str,
+    markup,
+):
+    photo_input = None
+    if data.get("qris_string"):
+        try:
+            photo_input = io.BytesIO(_render_qr_png(data["qris_string"]))
+        except Exception as e:
+            log.warning("Local QR render failed | err=%r", e)
+    if photo_input is None:
+        photo_input = data.get("qr_url") or data["qris_id"]
+
+    try:
+        sent = await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=photo_input,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        return sent
+    except Exception as e:
+        log.warning("send_photo failed, falling back to text | err=%r", e)
+        try:
+            return await status_msg.edit_text(
+                f"<b>QR page:</b> {data['qr_url']}\n\n{caption}",
+                parse_mode="HTML",
+                reply_markup=markup,
+                disable_web_page_preview=False,
+            )
+        except Exception as e2:
+            log.error("Failed to send payment message | err=%r", e2)
+            return None
+
 async def _start_buypremium_pm(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -381,7 +425,7 @@ async def _start_buypremium_pm(
         return
 
     if premium.is_premium(user_id):
-        extra = " (Owner)" if user_id in OWNER_ID else ""
+        extra = " (Owner)" if int(user_id) in OWNER_ID else ""
         return await msg.reply_text(
             f"<b>Your account is already PREMIUM{extra}.</b>\n\n"
             "You already have unlimited access to every feature.\n"
@@ -457,40 +501,9 @@ async def _start_buypremium_pm(
     )
     markup = _build_keyboard(short_id, data["qr_url"])
 
-    photo_input = None
-    if data.get("qris_string"):
-        try:
-            photo_input = io.BytesIO(_render_qr_png(data["qris_string"]))
-        except Exception as e:
-            log.warning("Local QR render failed | err=%r", e)
-    if photo_input is None:
-        photo_input = data.get("qr_url") or data["qris_id"]
-
-    sent = None
-    try:
-        sent = await context.bot.send_photo(
-            chat_id=chat_id,
-            photo=photo_input,
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-    except Exception as e:
-        log.warning("send_photo failed, falling back to text | err=%r", e)
-        try:
-            sent = await status_msg.edit_text(
-                f"<b>QR page:</b> {data['qr_url']}\n\n{caption}",
-                parse_mode="HTML",
-                reply_markup=markup,
-                disable_web_page_preview=False,
-            )
-        except Exception as e2:
-            log.error("Failed to send payment message | err=%r", e2)
-            return
+    sent = await _send_buypremium_invoice(context, chat_id, status_msg, data, caption, markup)
+    if not sent:
+        return
 
     if sent:
         payment_db.set_message_id(short_id, sent.message_id)

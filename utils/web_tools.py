@@ -133,8 +133,8 @@ async def run_web_search(query: str, max_results: int = 5, sources_out: list | N
         from utils.search_settings import get_search_engine
 
         engine = get_search_engine()
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug("Failed to read search engine setting, using default | err=%r", e)
 
     if search_backend_available():
         try:
@@ -174,7 +174,6 @@ async def run_web_search(query: str, max_results: int = 5, sources_out: list | N
 
     log.warning("Web search empty | q=%s", query)
     return ""
-
 
 
 def _call_name(call: dict) -> str:

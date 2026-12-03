@@ -145,7 +145,7 @@ async def waifu_next_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parsed = _parse_cb(q.data)
     if not parsed:
         return await q.answer()
-    chat_id, owner_id, action = parsed
+    chat_id, owner_id, _ = parsed
     user = update.effective_user
     if not user:
         return await q.answer()
@@ -175,7 +175,7 @@ async def waifu_pref_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parsed = _parse_cb(q.data)
     if not parsed:
         return await q.answer()
-    chat_id, owner_id, action = parsed
+    chat_id, owner_id, _ = parsed
     user = update.effective_user
     if not user:
         return await q.answer()

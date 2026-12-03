@@ -1,22 +1,28 @@
+import asyncio
+import html
+import json
+import logging
 import os
 import re
-import json
-import time
-import uuid
-import html
 import shutil
-import asyncio
-import aiohttp
-import aiofiles
-import logging
-from urllib.parse import urlparse, urlencode
-from utils.http import get_http_session
-from handlers.dl.constants import TMP_DIR,MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, is_invalid_video, check_media_size_limit, FileSizeLimitExceeded
-from handlers.dl.ytdlp import ytdlp_download
-from handlers.dl.proc import spawn_process, DEVNULL, PIPE, resolve_aria2
-from handlers.dl.progress import edit_status, TransferStats
+import uuid
+from urllib.parse import urlencode
 
+import aiofiles
+import aiohttp
+from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
+from handlers.dl.proc import DEVNULL, PIPE, resolve_aria2, spawn_process
+from handlers.dl.progress import TransferStats, edit_status
+from handlers.dl.utils import (
+    FileSizeLimitExceeded,
+    check_media_size_limit,
+    host_from_url,
+    host_matches_domain,
+    is_invalid_video,
+    sanitize_filename,
+)
+from handlers.dl.ytdlp import ytdlp_download
+from utils.http import get_http_session
 try:
     from handlers.dl.constants import BASE_DIR
 except Exception:
@@ -50,12 +56,12 @@ def _clip(text: str, limit: int = 350) -> str:
     return text if len(text) <= limit else text[:limit] + "...<cut>"
 
 def is_pinterest_url(url: str) -> bool:
-    text = (url or "").strip()
-    if not text:
+    host = host_from_url(url)
+    if not host:
         return False
-    host = (urlparse(text).hostname or "").lower()
-    return "pinterest." in host or host.startswith("pin.")
-
+    if host_matches_domain(host, "pin.it"):
+        return True
+    return bool(re.search(r"(?:^|\.)pinterest\.[a-z.]+$", host))
 def _load_cookie_header(path: str) -> str:
     global _COOKIE_HEADER_CACHE
     if _COOKIE_HEADER_CACHE is not None:
@@ -297,7 +303,7 @@ async def _probe_total_bytes(session, url: str, headers: dict | None = None) -> 
         pass
     return 0
 
-async def _aria2c_download_with_progress(session, media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None):
+async def _aria2c_download_with_progress(session, media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None, timeout: float = 600.0):
     aria2 = resolve_aria2()
     if not aria2:
         raise RuntimeError("aria2c not found in PATH")
@@ -309,16 +315,22 @@ async def _aria2c_download_with_progress(session, media_url: str, out_path: str,
     cmd = [
         aria2, "--dir", out_dir, "--out", out_name, "--file-allocation=none", "--allow-overwrite=true",
         "--auto-file-renaming=false", "--continue=true", "--max-connection-per-server=16", "--split=16",
-        "--min-split-size=1M", "--summary-interval=0", "--download-result=hide", "--console-log-level=warn"
+        "--min-split-size=1M", "--summary-interval=0", "--download-result=hide", "--console-log-level=warn",
     ]
     for k, v in (headers or {}).items():
         if v:
             cmd.extend(["--header", f"{k}: {v}"])
-    cmd.append(media_url)
+    cmd.extend(["--", media_url])
     _dbg("aria2c start | out=%s url=%s", out_path, _clip(media_url))
     proc = await spawn_process(*cmd, stdout=DEVNULL, stderr=PIPE)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     stats = TransferStats(total)
     while proc.returncode is None:
+        if timeout and (loop.time() - started) > timeout:
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError(f"aria2c timeout after {timeout}s")
         await asyncio.sleep(0.7)
         if not os.path.exists(out_path):
             continue
@@ -329,10 +341,8 @@ async def _aria2c_download_with_progress(session, media_url: str, out_path: str,
         if downloaded <= 0:
             continue
         if downloaded > MAX_TG_SIZE:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            proc.kill()
+            await proc.wait()
             raise FileSizeLimitExceeded("Pinterest media exceeds 2GB limit. Download canceled.")
         await stats.update(downloaded, bot, chat_id, status_msg_id, title_text, kind="Pinterest download", label=os.path.basename(out_path), log_interval=2.5, edit_interval=3.0)
     _, stderr = await proc.communicate()
@@ -340,7 +350,6 @@ async def _aria2c_download_with_progress(session, media_url: str, out_path: str,
         err = stderr.decode(errors="ignore").strip() if stderr else ""
         raise RuntimeError(err or f"aria2c exited with code {proc.returncode}")
     stats.log_done("Pinterest download", label=os.path.basename(out_path), size=os.path.getsize(out_path))
-
 async def _aiohttp_download_with_progress(session, media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None):
     async with session.get(media_url, headers=headers, timeout=aiohttp.ClientTimeout(total=600), allow_redirects=True) as r:
         if r.status >= 400:
@@ -381,22 +390,30 @@ async def _download_with_best_engine(session, media_url: str, out_path: str, bot
                 pass
         await _aiohttp_download_with_progress(session, media_url, out_path, bot, chat_id, status_msg_id, title_text, headers=headers)
 
-async def _ffmpeg_hls_download(media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None):
+async def _ffmpeg_hls_download(media_url: str, out_path: str, bot, chat_id, status_msg_id, title_text: str, headers: dict | None = None, timeout: float = 600.0):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found in PATH")
     await _safe_edit_status(bot, chat_id, status_msg_id, f"<b>{html.escape(title_text)}</b>\n\n<code>Processing HLS stream...</code>")
-    header_text = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items() if v)
+    header_text = "".join(
+        f"{str(k).replace(chr(13), '').replace(chr(10), '')}: {str(v).replace(chr(13), '').replace(chr(10), '')}\r\n"
+        for k, v in (headers or {}).items()
+        if v
+    )
     cmd = [ffmpeg, "-y"]
     if header_text:
         cmd += ["-headers", header_text]
     cmd += ["-i", media_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", out_path]
     proc = await spawn_process(*cmd, stdout=DEVNULL, stderr=PIPE)
-    _, stderr = await proc.communicate()
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError(f"ffmpeg timeout after {timeout}s") from exc
     if proc.returncode != 0:
         err = stderr.decode(errors="ignore").strip() if stderr else ""
         raise RuntimeError(err or f"ffmpeg exited with code {proc.returncode}")
-
 def _guess_ext(item: dict) -> str:
     url = str(item.get("url") or "").lower()
     media_type = str(item.get("type") or "").lower()
@@ -464,17 +481,18 @@ async def fetch_pinterest_pin(raw_url: str) -> dict:
         raise RuntimeError("failed to extract Pinterest pin ID")
     return await _get_pin_data(pin_id)
 
-async def pinterest_scrape_download(raw_url:str,fmt_key:str,bot,chat_id,status_msg_id,format_id:str|None=None,has_audio:bool=False,metadata_ready:bool=False,prefetched:dict|None=None):
-    del fmt_key,format_id,has_audio
+async def pinterest_scrape_download(raw_url: str, fmt_key: str, bot, chat_id, status_msg_id, format_id: str | None = None, has_audio: bool = False, metadata_ready: bool = False, prefetched: dict | None = None):
+    del fmt_key, format_id, has_audio
     if not metadata_ready:
-        await _safe_edit_status(bot,chat_id,status_msg_id,"<b>Scraping Pinterest media...</b>")
-    pin_data=prefetched if isinstance(prefetched,dict) and prefetched else await fetch_pinterest_pin(raw_url)
-    parsed=_extract_pin_media(pin_data)
-    result=await _download_pin_items(parsed,bot,chat_id,status_msg_id)
-    _dbg("pinterest scrape success | pin_id=%s result=%s",pin_data.get("id"),"album" if result.get("items") else "single")
+        await _safe_edit_status(bot, chat_id, status_msg_id, "<b>Scraping Pinterest media...</b>")
+    pin_data = prefetched if isinstance(prefetched, dict) and prefetched else await fetch_pinterest_pin(raw_url)
+    parsed = _extract_pin_media(pin_data)
+    result = await _download_pin_items(parsed, bot, chat_id, status_msg_id)
+    _dbg("pinterest scrape success | pin_id=%s result=%s", pin_data.get("id"), "album" if result.get("items") else "single")
     return result
 
-async def pinterest_download(raw_url:str,fmt_key:str,bot,chat_id,status_msg_id,format_id:str|None=None,has_audio:bool=False,metadata_ready:bool=False):
+
+async def pinterest_download(raw_url: str, fmt_key: str, bot, chat_id, status_msg_id, format_id: str | None = None, has_audio: bool = False, metadata_ready: bool = False):
     try:
         return await pinterest_scrape_download(
             raw_url=raw_url,
@@ -489,7 +507,6 @@ async def pinterest_download(raw_url:str,fmt_key:str,bot,chat_id,status_msg_id,f
     except Exception as e:
         if isinstance(e, FileSizeLimitExceeded):
             raise
-        log.exception("Pinterest scraping failed, fallback to yt-dlp | url=%s err=%r",raw_url,e)
-        await _safe_edit_status(bot,chat_id,status_msg_id,"<b>Pinterest scraping failed</b>\n\n<i>Fallback to yt-dlp...</i>")
-        return await ytdlp_download(raw_url,fmt_key,bot,chat_id,status_msg_id,format_id=format_id,has_audio=has_audio)
-        
+        log.exception("Pinterest scraping failed, fallback to yt-dlp | url=%s err=%r", raw_url, e)
+        await _safe_edit_status(bot, chat_id, status_msg_id, "<b>Pinterest scraping failed</b>\n\n<i>Fallback to yt-dlp...</i>")
+        return await ytdlp_download(raw_url, fmt_key, bot, chat_id, status_msg_id, format_id=format_id, has_audio=has_audio)

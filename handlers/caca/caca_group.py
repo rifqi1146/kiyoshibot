@@ -10,7 +10,7 @@ async def _is_admin_or_owner(update: Update, context: ContextTypes.DEFAULT_TYPE)
     chat = update.effective_chat
     if not user or not chat:
         return False
-    if user.id in OWNER_ID:
+    if int(user.id) in OWNER_ID:
         return True
     if chat.type not in ("group", "supergroup"):
         return False
@@ -54,7 +54,7 @@ async def cacaa_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await msg.reply_text("<b>Caca status in this group: ENABLED</b>", parse_mode="HTML")
         return await msg.reply_text("<b>Caca status in this group: DISABLED</b>", parse_mode="HTML")
     if cmd == "list":
-        if user.id not in OWNER_ID:
+        if int(user.id) not in OWNER_ID:
             return
         if not groups:
             return await msg.reply_text("<b>No active groups yet.</b>", parse_mode="HTML")

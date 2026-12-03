@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import logging
 import os
 
@@ -29,20 +27,6 @@ def set_provider(name: str) -> bool:
 
 def shiteru_ready() -> bool:
     return bool(_api_key())
-
-
-def _usage_from(data: dict) -> dict:
-    usage = (data or {}).get("usage") or {}
-    if not isinstance(usage, dict):
-        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or (prompt + completion))
-    return {
-        "prompt_tokens": max(0, prompt),
-        "completion_tokens": max(0, completion),
-        "total_tokens": max(0, total),
-    }
 
 
 async def chat_stream(messages: list[dict], usage_out: dict | None = None, sources_out: list | None = None):

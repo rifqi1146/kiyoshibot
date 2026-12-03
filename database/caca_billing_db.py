@@ -1,8 +1,8 @@
-
+import logging
 import os
+import sqlite3
 import time
 import uuid
-import logging
 from typing import Any
 
 from database.db import db_session
@@ -28,10 +28,11 @@ def calculate_gross_amount(target_net_rp: int, fee_bps: int = GATEWAY_FEE_BPS) -
     fee = gross - target
     return gross, fee
 
+
 PRESET_PACKAGES: dict[int, dict[str, int]] = {
-    3000:  {"price": 3000,  "base": 300000,  "bonus": 0,      "total": 300000,  "days": 7},
-    5000:  {"price": 5000,  "base": 500000,  "bonus": 10000,  "total": 510000,  "days": 10},
-    10000: {"price": 10000, "base": 1000000, "bonus": 50000,  "total": 1050000, "days": 14},
+    3000: {"price": 3000, "base": 300000, "bonus": 0, "total": 300000, "days": 7},
+    5000: {"price": 5000, "base": 500000, "bonus": 10000, "total": 510000, "days": 10},
+    10000: {"price": 10000, "base": 1000000, "bonus": 50000, "total": 1050000, "days": 14},
     20000: {"price": 20000, "base": 2000000, "bonus": 120000, "total": 2120000, "days": 21},
     30000: {"price": 30000, "base": 3000000, "bonus": 300000, "total": 3300000, "days": 30},
 }
@@ -74,16 +75,16 @@ def init_db():
             )
             """
         )
-        for col, ddl in (
-            ("base_amount", "ALTER TABLE caca_invoices ADD COLUMN base_amount INTEGER NOT NULL DEFAULT 0"),
-            ("gateway_fee", "ALTER TABLE caca_invoices ADD COLUMN gateway_fee INTEGER NOT NULL DEFAULT 0"),
-            ("fee_bps", "ALTER TABLE caca_invoices ADD COLUMN fee_bps INTEGER NOT NULL DEFAULT 0"),
-            ("qr_url", "ALTER TABLE caca_invoices ADD COLUMN qr_url TEXT"),
+        for ddl in (
+            "ALTER TABLE caca_invoices ADD COLUMN base_amount INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE caca_invoices ADD COLUMN gateway_fee INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE caca_invoices ADD COLUMN fee_bps INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE caca_invoices ADD COLUMN qr_url TEXT",
         ):
             try:
                 con.execute(ddl)
-            except Exception:
-                pass
+            except sqlite3.OperationalError as e:
+                log.debug("Skipping caca_invoices migration (%s): %r", ddl, e)
         con.execute(
             "UPDATE caca_invoices SET base_amount = amount WHERE base_amount = 0"
         )
@@ -271,7 +272,7 @@ def save_invoice(
 
 def get_invoice(short_id: str) -> dict[str, Any] | None:
     with db_session(DB_PATH) as con:
-        con.row_factory = __import__("sqlite3").Row
+        con.row_factory = sqlite3.Row
         row = con.execute("SELECT * FROM caca_invoices WHERE short_id = ?", (short_id,)).fetchone()
         return dict(row) if row else None
 
@@ -284,7 +285,7 @@ def set_invoice_message_id(short_id: str, message_id: int | None):
 
 def active_invoice_for_user(user_id: int) -> dict[str, Any] | None:
     with db_session(DB_PATH) as con:
-        con.row_factory = __import__("sqlite3").Row
+        con.row_factory = sqlite3.Row
         row = con.execute(
             """
             SELECT * FROM caca_invoices
@@ -305,7 +306,7 @@ def set_invoice_status(short_id: str, status: str):
 def fulfill_payment(short_id: str, paid_at: float | None = None) -> bool:
     now = float(paid_at or time.time())
     with db_session(DB_PATH) as con:
-        con.row_factory = __import__("sqlite3").Row
+        con.row_factory = sqlite3.Row
         inv = con.execute("SELECT * FROM caca_invoices WHERE short_id = ?", (short_id,)).fetchone()
         if not inv or inv["status"] == "PAID":
             return False
@@ -345,8 +346,8 @@ def fulfill_payment(short_id: str, paid_at: float | None = None) -> bool:
         except Exception as e:
             try:
                 con.execute("ROLLBACK")
-            except Exception:
-                pass
+            except sqlite3.Error as rollback_err:
+                log.debug("Fulfill payment rollback failed: %r", rollback_err)
             log.error("Failed to fulfill payment | short_id=%s err=%r", short_id, e)
             raise
 
@@ -354,7 +355,7 @@ def fulfill_payment(short_id: str, paid_at: float | None = None) -> bool:
 def get_user_balance(user_id: int) -> dict[str, Any]:
     now = time.time()
     with db_session(DB_PATH) as con:
-        con.row_factory = __import__("sqlite3").Row
+        con.row_factory = sqlite3.Row
 
         con.execute(
             "UPDATE caca_credit_lots SET status = 'EXPIRED' WHERE user_id = ? AND status = 'ACTIVE' AND expires_at <= ?",
@@ -427,7 +428,7 @@ def admin_add_credit(
     expires_at = now + (duration_days * 86400)
 
     with db_session(DB_PATH) as con:
-        con.row_factory = __import__("sqlite3").Row
+        con.row_factory = sqlite3.Row
         try:
             con.execute("BEGIN IMMEDIATE")
             target_lot = None
@@ -480,8 +481,8 @@ def admin_add_credit(
         except Exception:
             try:
                 con.execute("ROLLBACK")
-            except Exception:
-                pass
+            except sqlite3.Error as rollback_err:
+                log.debug("Admin add credit rollback failed: %r", rollback_err)
             raise
 
     return {
@@ -564,8 +565,8 @@ def reserve_credits(user_id: int, amount: int = 2000, timeout_sec: int = 120) ->
         except Exception as e:
             try:
                 con.execute("ROLLBACK")
-            except Exception:
-                pass
+            except sqlite3.Error as rollback_err:
+                log.debug("Reserve credits rollback failed: %r", rollback_err)
             log.warning("Reserve credits failed | user_id=%s err=%r", user_id, e)
             return None
 
@@ -601,7 +602,7 @@ def settle_usage(
         cost_credits = (prompt_tokens * RATE_INPUT_TOKEN) + (completion_tokens * RATE_OUTPUT_TOKEN)
 
     with db_session(DB_PATH) as con:
-        con.row_factory = __import__("sqlite3").Row
+        con.row_factory = sqlite3.Row
         try:
             con.execute("BEGIN IMMEDIATE")
 
@@ -659,8 +660,8 @@ def settle_usage(
         except Exception as e:
             try:
                 con.execute("ROLLBACK")
-            except Exception:
-                pass
+            except sqlite3.Error as rollback_err:
+                log.debug("Settle usage rollback failed: %r", rollback_err)
             log.error("Settle usage failed | user_id=%s err=%r", user_id, e)
             raise
 
@@ -755,5 +756,5 @@ def get_admin_overview() -> dict[str, Any]:
 
 try:
     init_db()
-except Exception:
-    pass
+except Exception as e:
+    log.warning("caca_billing_db init_db failed at import | err=%r", e)

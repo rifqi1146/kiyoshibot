@@ -9,7 +9,7 @@ from utils.config import OWNER_ID
 
 async def restart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    if not user or user.id not in OWNER_ID:
+    if not user or int(user.id) not in OWNER_ID:
         return
 
     await update.message.reply_text(

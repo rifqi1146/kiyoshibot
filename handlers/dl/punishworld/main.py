@@ -1,20 +1,16 @@
-import os
-import uuid
-import shutil
-import logging
 import asyncio
+import logging
+import os
+import shutil
+import uuid
 from urllib.parse import urlparse
 
-from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
+from handlers.dl.constants import TMP_DIR
+from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
+
+from . import extractor
 
 log = logging.getLogger(__name__)
-
-
-def _import_extractor():
-    from . import extractor
-    return extractor
-
 
 def is_punishworld_url(url: str) -> bool:
     try:
@@ -40,33 +36,32 @@ async def punishworld_download(
 ):
     del format_id, has_audio, known_size
 
-    ext = _import_extractor()
     work_dir = os.path.join(TMP_DIR, f"punish_{uuid.uuid4().hex[:10]}")
     os.makedirs(work_dir, exist_ok=True)
     final_path = None
 
     try:
         if not metadata_ready:
-            await ext._safe_edit_status(bot, chat_id, status_msg_id, "<b>Scraping punishworld.com...</b>")
+            await extractor._safe_edit_status(bot, chat_id, status_msg_id, "<b>Scraping punishworld.com...</b>")
 
-        post = await asyncio.to_thread(ext.scrape_post, raw_url)
+        post = await asyncio.to_thread(extractor.scrape_post, raw_url)
         title = sanitize_filename(post.get("title") or "PunishWorld", 100)
         sources = post.get("sources") or []
 
         if not sources:
             raise RuntimeError("No video to download in this post")
 
-        item = ext.pick_best(sources)
+        item = extractor.pick_best(sources)
         url = item["url"]
 
         if fmt_key == "mp3":
             raw_path = os.path.join(work_dir, "source.mp4")
-            await ext.download_to_file(url, raw_path, bot, chat_id, status_msg_id, title)
+            await extractor.download_to_file(url, raw_path, bot, chat_id, status_msg_id, title)
             final_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_punish.mp3")
-            await asyncio.to_thread(ext.extract_audio, raw_path, final_path)
+            await asyncio.to_thread(extractor.extract_audio, raw_path, final_path)
             result = {"path": final_path, "title": title}
             cover = await asyncio.to_thread(
-                ext.download_thumb,
+                extractor.download_thumb,
                 post.get("thumbnail"),
                 os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_punish_thumb.jpg"),
             )
@@ -76,8 +71,7 @@ async def punishworld_download(
             return result
 
         final_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_punish.mp4")
-        await ext.download_to_file(url, final_path, bot, chat_id, status_msg_id, title)
-
+        await extractor.download_to_file(url, final_path, bot, chat_id, status_msg_id, title)
         log.info(
             "PunishWorld sukses | title=%r quality=%s size=%.2fMB",
             title, item.get("label"), os.path.getsize(final_path) / 1024 / 1024,

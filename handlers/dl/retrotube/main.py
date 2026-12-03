@@ -5,9 +5,10 @@ import logging
 import asyncio
 
 from handlers.dl.constants import TMP_DIR
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
-from .constants import RETROTUBE_DOMAINS, _PREFERRED_HOSTS, DEBUG_RETROTUBE, is_retrotube_domain
-from .extractor import _scrape_post, _mirror_urls, _resolve_embed, _host
+from handlers.dl.remux import download_hls_aes_ffmpeg
+from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
+from .constants import DEBUG_RETROTUBE, UA, _PREFERRED_HOSTS, is_retrotube_domain
+from .extractor import _host, _mirror_urls, _resolve_embed, _scrape_post
 from .download import (
     _fetch_segments,
     _download_segments,
@@ -132,8 +133,6 @@ async def retrotube_download(
                 elif k == "hls":
                     segments = await asyncio.to_thread(_fetch_segments, mu, cand)
                     if segments and segments[0] == "__AES_HLS__":
-                        from handlers.dl.remux import download_hls_aes_ffmpeg
-                        from handlers.dl.retrotube.constants import UA
                         variant_url = segments[1]
                         if fmt_key == "mp3":
                             final_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_retrotube.mp3")

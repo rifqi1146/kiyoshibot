@@ -405,7 +405,6 @@ async def _process_new_member(chat, user, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def wlc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global WELCOME_ENABLED_CHATS
     msg = update.message
     chat = update.effective_chat
     if not msg or not chat or not await is_admin_or_owner(update, context):
@@ -564,21 +563,14 @@ async def _on_verification_success(bot, chat_id: int, user_id: int):
         except Exception:
             pass
 
-async def web_verify_get(request):
-    token = request.query.get("token")
-    if not token or token not in VERIFY_TOKENS:
-        return web.Response(text="Invalid or expired verification token.", status=400)
-
-    _, _, method = VERIFY_TOKENS[token]
-
+def _render_verify_page(token: str, method: str) -> str:
     if method == "cf":
         script_tag = '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
         widget_tag = f'<div class="cf-turnstile" data-sitekey="{TURNSTILE_SITE_KEY}" data-callback="onCaptchaSuccess" data-theme="dark"></div>'
     else:
         script_tag = '<script src="https://js.hcaptcha.com/1/api.js" async defer></script>'
         widget_tag = f'<div class="h-captcha" data-sitekey="{HCAPTCHA_SITE_KEY}" data-callback="onCaptchaSuccess" data-theme="dark"></div>'
-
-    html = f"""<!DOCTYPE html>
+    return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -727,19 +719,17 @@ async def web_verify_get(request):
     </script>
 </body>
 </html>"""
-    return web.Response(text=html, content_type='text/html')
 
 
-async def web_verify_post(request):
-    data = await request.post()
-    token = data.get("token")
-
+async def web_verify_get(request):
+    token = request.query.get("token")
     if not token or token not in VERIFY_TOKENS:
-        log.warning("WEB_DEBUG: Invalid token")
-        return web.Response(text="Invalid or expired token.", status=400)
+        return web.Response(text="Invalid or expired verification token.", status=400)
+    _, _, method = VERIFY_TOKENS[token]
+    return web.Response(text=_render_verify_page(token, method), content_type='text/html')
 
-    chat_id, user_id, method = VERIFY_TOKENS[token]
 
+async def _verify_captcha_token(method: str, data) -> tuple[bool, str, int]:
     if method == "cf":
         captcha_response = data.get("cf-turnstile-response")
         secret_key = TURNSTILE_SECRET_KEY
@@ -753,33 +743,45 @@ async def web_verify_post(request):
 
     if not captcha_response:
         log.warning(f"WEB_DEBUG: Captcha empty ({log_name})")
-        return web.Response(text="Captcha validation missing.", status=400)
+        return False, "Captcha validation missing.", 400
 
     session = await get_http_session()
     try:
         async with session.post(
             verify_url,
             data={"secret": secret_key, "response": captcha_response},
-            timeout=10
+            timeout=10,
         ) as resp:
             result = await resp.json()
             log.info(f"WEB_DEBUG: {log_name} result: {result}")
     except Exception as e:
         log.error(f"WEB_DEBUG: {log_name} request failed: {e}")
-        return web.Response(text="Verification service unavailable. Please try again later.", status=503)
+        return False, "Verification service unavailable. Please try again later.", 503
 
     if not result.get("success"):
         log.warning(f"WEB_DEBUG: {log_name} rejected")
-        return web.Response(text="Verification failed. Please try again.", status=403)
+        return False, "Verification failed. Please try again.", 403
+    return True, "", 200
+
+
+async def web_verify_post(request):
+    data = await request.post()
+    token = data.get("token")
+    if not token or token not in VERIFY_TOKENS:
+        log.warning("WEB_DEBUG: Invalid token")
+        return web.Response(text="Invalid or expired token.", status=400)
+
+    chat_id, user_id, method = VERIFY_TOKENS[token]
+    ok, err_text, status = await _verify_captcha_token(method, data)
+    if not ok:
+        return web.Response(text=err_text, status=status)
 
     VERIFY_TOKENS.pop(token)
-
     if BOT_INSTANCE:
         log.info(f"WEB_DEBUG: Triggering unban for {user_id} in {chat_id}")
         await _on_verification_success(BOT_INSTANCE, chat_id, user_id)
     else:
         log.error("WEB_DEBUG: BOT_INSTANCE is None!")
-
     success_html = """<!DOCTYPE html>
 <html lang="en">
 <head>

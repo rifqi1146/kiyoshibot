@@ -3,7 +3,6 @@ import asyncio
 import html
 import io
 import logging
-import os
 import re
 import secrets
 import time
@@ -14,7 +13,6 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from database import caca_billing_db as bill
-from database import premium
 from handlers.payment import notify as pay_notify
 from utils import nasionalpay
 from utils.config import OWNER_ID
@@ -106,11 +104,6 @@ def parse_custom_amount(raw: str) -> int:
         )
     return amount
 
-
-def _access_allowed(user_id: int) -> bool:
-    if int(user_id) in OWNER_ID:
-        return True
-    return bill.is_freecaca_enabled()
 
 
 def _packages_keyboard() -> InlineKeyboardMarkup:
@@ -362,7 +355,7 @@ async def cacasaldo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def freecaca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
-    if not msg or not user or user.id not in OWNER_ID:
+    if not msg or not user or int(user.id) not in OWNER_ID:
         return
 
     args = [a.lower() for a in (context.args or [])]
@@ -407,7 +400,7 @@ async def freecaca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def addcredit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
-    if not msg or not user or user.id not in OWNER_ID:
+    if not msg or not user or int(user.id) not in OWNER_ID:
         return
 
     from handlers.moderation.helpers import (
@@ -531,7 +524,7 @@ async def addcredit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cacaadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
-    if not msg or not user or user.id not in OWNER_ID:
+    if not msg or not user or int(user.id) not in OWNER_ID:
         return
 
     args = context.args or []
@@ -876,6 +869,7 @@ async def _create_invoice(
 
     if sent:
         bill.set_invoice_message_id(short_id, sent.message_id)
+        register_message_owner(chat_id, sent.message_id, user_id)
         await pay_notify.notify_owner_event(
             context.bot, "caca", "new",
             user_id=user_id, trx_id=(inv or {}).get("trx_id") or data.get("trx_id"),
@@ -902,6 +896,216 @@ async def _create_invoice(
             )
 
 
+async def _handle_cacabill_new_or_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, q, user):
+    await q.answer()
+    chat = update.effective_chat
+    if chat and (chat.type in ("group", "supergroup") or int(chat.id) < 0):
+        return await q.edit_message_text(
+            "<b>Buy Caca Credit</b>\n\nOpen the bot in DM to top up: /cacatopup",
+            parse_mode="HTML",
+        )
+    try:
+        await q.edit_message_text(_packages_text(user.id), parse_mode="HTML", reply_markup=_packages_keyboard())
+    except Exception:
+        sent = await context.bot.send_message(
+            chat_id=chat.id,
+            text=_packages_text(user.id),
+            parse_mode="HTML",
+            reply_markup=_packages_keyboard(),
+        )
+        register_message_owner(chat.id, sent.message_id, user.id)
+
+
+async def _handle_cacabill_custom(update: Update, q, user):
+    chat = update.effective_chat
+    if not chat:
+        return
+    if chat.type in ("group", "supergroup") or int(chat.id) < 0:
+        return await q.answer("Custom top-up must be done in private chat.", show_alert=True)
+    _CUSTOM_FLOW[int(chat.id)] = {
+        "user_id": int(user.id),
+        "stage": "amount",
+        "created_at": time.time(),
+    }
+    await q.answer()
+    try:
+        await q.edit_message_text(
+            "<b>CUSTOM TOP-UP</b>\n\n"
+            "Send the top-up amount in rupiah (whole number).\n\n"
+            f"<b>Minimum:</b> <code>Rp {bill.CUSTOM_MIN_AMOUNT:,}</code>\n".replace(",", ".") +
+            f"<b>Maximum:</b> <code>Rp {bill.CUSTOM_MAX_AMOUNT:,}</code>\n".replace(",", ".") +
+            f"<b>Rate:</b> <code>Rp 1 = {bill.RATE_CREDIT_PER_RUPIAH} credit</code>\n\n"
+            "<i>Custom packages never receive preset bonuses.</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="cacabill:cancel")]]),
+        )
+    except Exception as e:
+        log.debug("custom prompt edit failed | err=%r", e)
+
+
+async def _handle_cacabill_pkg(q, parts: list[str]):
+    if len(parts) < 3:
+        return await q.answer()
+    try:
+        price = int(parts[2])
+    except ValueError:
+        return await q.answer("Invalid package.", show_alert=True)
+    pkg = bill.calculate_preset_package(price)
+    if not pkg:
+        return await q.answer("Unknown package.", show_alert=True)
+    await q.answer()
+    try:
+        await q.edit_message_text(
+            _summary_text(pkg["price"], pkg["base"], pkg["bonus"], pkg["total"], pkg["days"], False),
+            parse_mode="HTML",
+            reply_markup=_confirm_keyboard(pkg["price"], pkg["days"], False),
+        )
+    except Exception as e:
+        log.debug("package summary edit failed | err=%r", e)
+
+
+async def _handle_cacabill_dur(q, parts: list[str]):
+    if len(parts) < 4:
+        return await q.answer()
+    try:
+        amount = int(parts[2])
+        days = int(parts[3])
+    except ValueError:
+        return await q.answer("Invalid selection.", show_alert=True)
+    try:
+        pkg = bill.calculate_custom_package(amount, days)
+    except ValueError as e:
+        return await q.answer(str(e), show_alert=True)
+    await q.answer()
+    try:
+        await q.edit_message_text(
+            _summary_text(pkg["price"], pkg["base"], pkg["bonus"], pkg["total"], pkg["days"], True),
+            parse_mode="HTML",
+            reply_markup=_confirm_keyboard(pkg["price"], pkg["days"], True),
+        )
+    except Exception as e:
+        log.debug("custom summary edit failed | err=%r", e)
+
+
+async def _handle_cacabill_ok(update: Update, context: ContextTypes.DEFAULT_TYPE, q, user, parts: list[str]):
+    if len(parts) < 5:
+        return await q.answer("Invalid order.", show_alert=True)
+    kind, amount_s, days_s = parts[2], parts[3], parts[4]
+    try:
+        amount = int(amount_s)
+        days = int(days_s)
+    except ValueError:
+        return await q.answer("Invalid order.", show_alert=True)
+
+    if kind == "p":
+        pkg = bill.calculate_preset_package(amount)
+        if not pkg:
+            return await q.answer("Unknown package.", show_alert=True)
+        if days != pkg["days"]:
+            return await q.answer("Package duration mismatch.", show_alert=True)
+        base, bonus, total, duration = pkg["base"], pkg["bonus"], pkg["total"], pkg["days"]
+        is_custom = False
+    elif kind == "c":
+        try:
+            pkg = bill.calculate_custom_package(amount, days)
+        except ValueError as e:
+            return await q.answer(str(e), show_alert=True)
+        base, bonus, total, duration = pkg["base"], pkg["bonus"], pkg["total"], pkg["days"]
+        is_custom = True
+    else:
+        return await q.answer("Invalid order kind.", show_alert=True)
+
+    chat = update.effective_chat
+    if not chat:
+        return await q.answer()
+    if chat.type in ("group", "supergroup") or int(chat.id) < 0:
+        return await q.answer("Payment must be created in private chat.", show_alert=True)
+
+    _CUSTOM_FLOW.pop(int(chat.id), None)
+    await q.answer()
+    status_msg = None
+    try:
+        status_msg = await q.edit_message_text("<b>Creating your QRIS invoice...</b>", parse_mode="HTML")
+    except Exception:
+        pass
+    return await _create_invoice(
+        update, context,
+        user_id=int(user.id), chat_id=int(chat.id),
+        amount=amount, credit_base=base, credit_bonus=bonus,
+        credit_total=total, duration_days=duration, is_custom=is_custom,
+        status_msg=status_msg,
+    )
+
+
+async def _handle_cacabill_invoice_action(context: ContextTypes.DEFAULT_TYPE, q, user, action: str, parts: list[str]):
+    if len(parts) < 3:
+        return await q.answer()
+    short_id = parts[2]
+    inv = bill.get_invoice(short_id)
+    if not inv:
+        return await q.answer("Invoice not found.", show_alert=True)
+    if int(user.id) != int(inv["user_id"]):
+        return await q.answer("This payment does not belong to you.", show_alert=True)
+
+    if action == "can":
+        _stop_polling(context, short_id)
+        if inv["status"] == "PENDING":
+            bill.set_invoice_status(short_id, "CANCELLED")
+            await pay_notify.notify_owner_event(
+                context.bot, "caca", "cancelled",
+                user_id=inv["user_id"], trx_id=inv["trx_id"], amount=inv["amount"],
+                base_amount=inv.get("base_amount"), fee_amount=inv.get("gateway_fee"),
+                details={
+                    "Package": "Custom amount" if inv.get("is_custom") else "Preset package",
+                    "Credits": _fmt_credits(inv["credit_total"]),
+                    "Reference": short_id,
+                },
+            )
+        await q.answer("Invoice cancelled.")
+        try:
+            await q.edit_message_caption(
+                caption="<b>PAYMENT CANCELLED</b>\n\nNo credit was issued.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        return
+
+    if inv["status"] == "PAID":
+        return await q.answer("Payment already confirmed. Credit issued.", show_alert=True)
+
+    now = time.time()
+    if now >= inv["deadline"]:
+        await _close_as_expired(context, inv)
+        return await q.answer("Invoice expired.", show_alert=True)
+
+    async with _lock(short_id):
+        try:
+            res = await nasionalpay.check_payment(trx_id=inv["trx_id"] or inv["qris_id"])
+        except Exception as e:
+            log.warning("Manual Caca check failed | short_id=%s err=%r", short_id, e)
+            return await q.answer(f"Could not check the payment status: {e}", show_alert=True)
+
+        if res.get("paid") or res.get("status") == "PAID":
+            await _close_as_paid(context, inv)
+            return await q.answer("Payment received. Credit has been added.", show_alert=True)
+        if res.get("status") == "EXPIRED":
+            await _close_as_expired(context, inv)
+            return await q.answer("Invoice expired.", show_alert=True)
+
+        remaining = max(0, int(inv["deadline"] - now))
+        rem_m, rem_s = divmod(remaining, 60)
+        try:
+            await q.edit_message_caption(
+                caption=_invoice_caption(inv, "PENDING", now),
+                parse_mode="HTML",
+                reply_markup=_invoice_keyboard(short_id, inv.get("qr_url") or inv["qris_id"]),
+            )
+        except Exception:
+            pass
+        return await q.answer(f"Status: PENDING. Time left {rem_m:02d}:{rem_s:02d}.", show_alert=False)
+
+
 async def cacabill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not q or not q.data:
@@ -920,23 +1124,14 @@ async def cacabill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         me = await context.bot.get_me()
         return await q.answer(url=f"https://t.me/{me.username or ''}?start=buycaca")
 
-    if action in ("new", "menu"):
-        await q.answer()
-        chat = update.effective_chat
-        if chat and (chat.type in ("group", "supergroup") or int(chat.id) < 0):
-            return await q.edit_message_text(
-                "<b>Buy Caca Credit</b>\n\nOpen the bot in DM to top up: /cacatopup",
-                parse_mode="HTML",
-            )
-        try:
-            await q.edit_message_text(_packages_text(user.id), parse_mode="HTML", reply_markup=_packages_keyboard())
-        except Exception:
-            sent = await context.bot.send_message(
-                chat_id=chat.id, text=_packages_text(user.id),
-                parse_mode="HTML", reply_markup=_packages_keyboard(),
-            )
-            register_message_owner(chat.id, sent.message_id, user.id)
+    if not q.message:
+        return await q.answer()
+
+    if not await guard_callback_owner(q):
         return
+
+    if action in ("new", "menu"):
+        return await _handle_cacabill_new_or_menu(update, context, q, user)
 
     if action == "close":
         try:
@@ -956,9 +1151,6 @@ async def cacabill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
-    if not await guard_callback_owner(q, expected_user_id=user.id):
-        return
-
     if action == "bal":
         await q.answer()
         try:
@@ -968,193 +1160,19 @@ async def cacabill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if action == "custom":
-        chat = update.effective_chat
-        if not chat:
-            return
-        if chat.type in ("group", "supergroup") or int(chat.id) < 0:
-            return await q.answer("Custom top-up must be done in private chat.", show_alert=True)
-        _CUSTOM_FLOW[int(chat.id)] = {
-            "user_id": int(user.id),
-            "stage": "amount",
-            "created_at": time.time(),
-        }
-        await q.answer()
-        try:
-            await q.edit_message_text(
-                "<b>CUSTOM TOP-UP</b>\n\n"
-                f"Send the top-up amount in rupiah (whole number).\n\n"
-                f"<b>Minimum:</b> <code>Rp {bill.CUSTOM_MIN_AMOUNT:,}</code>\n".replace(",", ".") +
-                f"<b>Maximum:</b> <code>Rp {bill.CUSTOM_MAX_AMOUNT:,}</code>\n".replace(",", ".") +
-                f"<b>Rate:</b> <code>Rp 1 = {bill.RATE_CREDIT_PER_RUPIAH} credit</code>\n\n"
-                "<i>Custom packages never receive preset bonuses.</i>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="cacabill:cancel")]]),
-            )
-        except Exception as e:
-            log.debug("custom prompt edit failed | err=%r", e)
-        return
+        return await _handle_cacabill_custom(update, q, user)
 
     if action == "pkg":
-        if len(parts) < 3:
-            return await q.answer()
-        try:
-            price = int(parts[2])
-        except ValueError:
-            return await q.answer("Invalid package.", show_alert=True)
-        pkg = bill.calculate_preset_package(price)
-        if not pkg:
-            return await q.answer("Unknown package.", show_alert=True)
-        await q.answer()
-        try:
-            await q.edit_message_text(
-                _summary_text(pkg["price"], pkg["base"], pkg["bonus"], pkg["total"], pkg["days"], False),
-                parse_mode="HTML",
-                reply_markup=_confirm_keyboard(pkg["price"], pkg["days"], False),
-            )
-        except Exception as e:
-            log.debug("package summary edit failed | err=%r", e)
-        return
+        return await _handle_cacabill_pkg(q, parts)
 
     if action == "dur":
-        if len(parts) < 4:
-            return await q.answer()
-        try:
-            amount = int(parts[2])
-            days = int(parts[3])
-        except ValueError:
-            return await q.answer("Invalid selection.", show_alert=True)
-        try:
-            pkg = bill.calculate_custom_package(amount, days)
-        except ValueError as e:
-            return await q.answer(str(e), show_alert=True)
-        await q.answer()
-        try:
-            await q.edit_message_text(
-                _summary_text(pkg["price"], pkg["base"], pkg["bonus"], pkg["total"], pkg["days"], True),
-                parse_mode="HTML",
-                reply_markup=_confirm_keyboard(pkg["price"], pkg["days"], True),
-            )
-        except Exception as e:
-            log.debug("custom summary edit failed | err=%r", e)
-        return
+        return await _handle_cacabill_dur(q, parts)
 
     if action == "ok":
-        if len(parts) < 5:
-            return await q.answer("Invalid order.", show_alert=True)
-        kind, amount_s, days_s = parts[2], parts[3], parts[4]
-        try:
-            amount = int(amount_s)
-            days = int(days_s)
-        except ValueError:
-            return await q.answer("Invalid order.", show_alert=True)
-
-        if kind == "p":
-            pkg = bill.calculate_preset_package(amount)
-            if not pkg:
-                return await q.answer("Unknown package.", show_alert=True)
-            if days != pkg["days"]:
-                return await q.answer("Package duration mismatch.", show_alert=True)
-            base, bonus, total, duration = pkg["base"], pkg["bonus"], pkg["total"], pkg["days"]
-            is_custom = False
-        elif kind == "c":
-            try:
-                pkg = bill.calculate_custom_package(amount, days)
-            except ValueError as e:
-                return await q.answer(str(e), show_alert=True)
-            base, bonus, total, duration = pkg["base"], pkg["bonus"], pkg["total"], pkg["days"]
-            is_custom = True
-        else:
-            return await q.answer("Invalid order kind.", show_alert=True)
-
-        chat = update.effective_chat
-        if not chat:
-            return await q.answer()
-        if chat.type in ("group", "supergroup") or int(chat.id) < 0:
-            return await q.answer("Payment must be created in private chat.", show_alert=True)
-
-        _CUSTOM_FLOW.pop(int(chat.id), None)
-        await q.answer()
-        status_msg = None
-        try:
-            status_msg = await q.edit_message_text("<b>Creating your QRIS invoice...</b>", parse_mode="HTML")
-        except Exception:
-            pass
-        return await _create_invoice(
-            update, context,
-            user_id=int(user.id), chat_id=int(chat.id),
-            amount=amount, credit_base=base, credit_bonus=bonus,
-            credit_total=total, duration_days=duration, is_custom=is_custom,
-            status_msg=status_msg,
-        )
+        return await _handle_cacabill_ok(update, context, q, user, parts)
 
     if action in ("ref", "can"):
-        if len(parts) < 3:
-            return await q.answer()
-        short_id = parts[2]
-        inv = bill.get_invoice(short_id)
-        if not inv:
-            return await q.answer("Invoice not found.", show_alert=True)
-        if int(user.id) != int(inv["user_id"]):
-            return await q.answer("This payment does not belong to you.", show_alert=True)
-
-        if action == "can":
-            _stop_polling(context, short_id)
-            if inv["status"] == "PENDING":
-                bill.set_invoice_status(short_id, "CANCELLED")
-                await pay_notify.notify_owner_event(
-                    context.bot, "caca", "cancelled",
-                    user_id=inv["user_id"], trx_id=inv["trx_id"], amount=inv["amount"],
-                    base_amount=inv.get("base_amount"), fee_amount=inv.get("gateway_fee"),
-                    details={
-                        "Package": "Custom amount" if inv.get("is_custom") else "Preset package",
-                        "Credits": _fmt_credits(inv["credit_total"]),
-                        "Reference": short_id,
-                    },
-                )
-            await q.answer("Invoice cancelled.")
-            try:
-                await q.edit_message_caption(
-                    caption="<b>PAYMENT CANCELLED</b>\n\nNo credit was issued.",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
-            return
-
-        if inv["status"] == "PAID":
-            return await q.answer("Payment already confirmed. Credit issued.", show_alert=True)
-
-        now = time.time()
-        if now >= inv["deadline"]:
-            await _close_as_expired(context, inv)
-            return await q.answer("Invoice expired.", show_alert=True)
-
-        async with _lock(short_id):
-            try:
-                res = await nasionalpay.check_payment(trx_id=inv["trx_id"] or inv["qris_id"])
-            except Exception as e:
-                log.warning("Manual Caca check failed | short_id=%s err=%r", short_id, e)
-                return await q.answer(f"Could not check the payment status: {e}", show_alert=True)
-
-            if res.get("paid") or res.get("status") == "PAID":
-                await _close_as_paid(context, inv)
-                return await q.answer("Payment received. Credit has been added.", show_alert=True)
-            if res.get("status") == "EXPIRED":
-                await _close_as_expired(context, inv)
-                return await q.answer("Invoice expired.", show_alert=True)
-
-            remaining = max(0, int(inv["deadline"] - now))
-            rem_m, rem_s = divmod(remaining, 60)
-            try:
-                await q.edit_message_caption(
-                    caption=_invoice_caption(inv, "PENDING", now),
-                    parse_mode="HTML",
-                    reply_markup=_invoice_keyboard(short_id, inv.get("qr_url") or inv["qris_id"]),
-                )
-            except Exception:
-                pass
-            return await q.answer(f"Status: PENDING. Time left {rem_m:02d}:{rem_s:02d}.", show_alert=False)
+        return await _handle_cacabill_invoice_action(context, q, user, action, parts)
 
     return await q.answer()
-
 

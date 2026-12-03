@@ -83,8 +83,8 @@ def login(email: str = "", password: str = "") -> dict:
     finally:
         try:
             sess.close()
-        except Exception:
-            pass
+        except Exception as e:
+            log.debug("Drakor.id login session close failed | err=%r", e)
 
 
 def get_auth_cookies() -> dict:

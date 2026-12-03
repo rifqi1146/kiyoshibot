@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 
 import aiohttp
 
@@ -94,8 +95,6 @@ async def read_url(url: str, max_chars: int = 8000) -> str:
 
 
 def extract_urls(text: str) -> list[str]:
-    import re
-
     found = re.findall(r"https?://[^\s<>\]\)\"']+", text or "")
     seen: set[str] = set()
     out = []

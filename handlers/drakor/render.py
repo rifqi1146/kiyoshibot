@@ -209,7 +209,7 @@ def build_categories_content(page: int) -> tuple[str, str, InlineKeyboardMarkup]
     )
 
     plain_html = (
-        f"<b>📂 Categories</b>\n"
+        "<b>📂 Categories</b>\n"
         f"Page {page + 1} of {max_page} · {total} categories\n\n"
         "Select a category below:"
     )
@@ -252,7 +252,7 @@ def build_episodes_content(title: str, total_eps: int, session_id: str, idx: int
     )
 
     plain_html = (
-        f"<b>📦 Select Episode</b>\n"
+        "<b>📦 Select Episode</b>\n"
         f"<code>{t_esc}</code>\n\n"
         f"Total: {total_eps} episodes · Page {page + 1} of {max_page}\n\n"
         "Choose an episode to download:"

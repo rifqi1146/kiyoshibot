@@ -4,9 +4,6 @@ from .constants import _MANGA_CACHE_TTL, _MANGA_CACHE_MAX
 
 _MANGA_CACHE: dict[tuple[int, str], tuple[float, object]] = {}
 
-_MANGA_MESSAGE_LOCKS = {}
-_MANGA_LOCK_TIMES = {}
-
 
 def _udata_key(context, suffix: str):
     uid = getattr(getattr(context, "effective_user", None), "id", None)
@@ -47,47 +44,6 @@ def _udata_has(context, suffix: str) -> bool:
     return _udata_get(context, suffix) is not None
 
 
-def _message_lock_key(chat_id: int, message_id: int):
-    return (int(chat_id), int(message_id))
-
-
-def _cleanup_expired_locks():
-    now = time.time()
-    expired = [k for k, ts in list(_MANGA_LOCK_TIMES.items()) if now - ts > 300]
-    for k in expired:
-        _MANGA_MESSAGE_LOCKS.pop(k, None)
-        _MANGA_LOCK_TIMES.pop(k, None)
-
-
-def _set_message_lock(chat_id: int, message_id: int, user_id: int):
-    if chat_id is None or message_id is None or user_id is None:
-        return
-    _cleanup_expired_locks()
-    key = _message_lock_key(chat_id, message_id)
-    _MANGA_MESSAGE_LOCKS[key] = int(user_id)
-    _MANGA_LOCK_TIMES[key] = time.time()
-
-
-def _clear_message_lock(chat_id: int, message_id: int):
-    if chat_id is None or message_id is None:
-        return
-    key = _message_lock_key(chat_id, message_id)
-    _MANGA_MESSAGE_LOCKS.pop(key, None)
-    _MANGA_LOCK_TIMES.pop(key, None)
-
-
-def _move_message_lock(old_chat_id: int, old_message_id: int, new_chat_id: int, new_message_id: int, fallback_user_id: int | None = None):
-    old_key = _message_lock_key(old_chat_id, old_message_id)
-    owner_id = _MANGA_MESSAGE_LOCKS.pop(old_key, None)
-    _MANGA_LOCK_TIMES.pop(old_key, None)
-    if owner_id is None:
-        owner_id = fallback_user_id
-    if owner_id is not None and new_chat_id is not None and new_message_id is not None:
-        new_key = _message_lock_key(new_chat_id, new_message_id)
-        _MANGA_MESSAGE_LOCKS[new_key] = int(owner_id)
-        _MANGA_LOCK_TIMES[new_key] = time.time()
-
-
 _MANGA_REPLY_TARGETS: dict[tuple[int, int], int] = {}
 
 
@@ -107,27 +63,3 @@ def clear_reply_target(chat_id: int, message_id: int):
     if chat_id is None or message_id is None:
         return
     _MANGA_REPLY_TARGETS.pop((int(chat_id), int(message_id)), None)
-
-
-def _extract_reply_to(msg) -> int | None:
-    rtm = getattr(msg, "reply_to_message", None)
-    if rtm is None:
-        return None
-    return getattr(rtm, "message_id", None)
-
-
-async def _ensure_callback_lock(query) -> bool:
-    msg = query.message
-    if not msg or not query.from_user:
-        return False
-    _cleanup_expired_locks()
-    key = _message_lock_key(msg.chat_id, msg.message_id)
-    owner_id = _MANGA_MESSAGE_LOCKS.get(key)
-    if owner_id is None:
-        _MANGA_MESSAGE_LOCKS[key] = int(query.from_user.id)
-        _MANGA_LOCK_TIMES[key] = time.time()
-        return True
-    if int(owner_id) != int(query.from_user.id):
-        await query.answer("Not your button.", show_alert=True)
-        return False
-    return True

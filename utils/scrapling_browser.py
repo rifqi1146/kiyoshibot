@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import logging
@@ -69,8 +68,8 @@ def _reset_session():
         return
     try:
         _SESSION.close()
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug("Scrapling session close failed during reset | err=%r", e)
     _SESSION = None
 
 
@@ -163,8 +162,8 @@ def _fetch_job(url: str, kwargs: dict, page_action, page_setup,
             cks = getattr(resp, "cookies", None)
             if cks:
                 store_cookies(cks)
-        except Exception:
-            pass
+        except Exception as e:
+            log.debug("Scrapling cookie store failed | err=%r", e)
         return text
     except Exception as e:
         log.warning("Scrapling fetch failed, recycling session | url=%s err=%r", url, str(e)[:200])
@@ -218,5 +217,5 @@ def close_browser():
 
     try:
         _BROWSER_EXEC.submit(_close).result(timeout=30)
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug("Scrapling close_browser failed | err=%r", e)

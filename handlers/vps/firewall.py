@@ -35,25 +35,6 @@ def _owned_instance(user_id: int, vps_id: str):
     return inst, None
 
 
-def _ensure_sg(inst: dict) -> str | None:
-    if inst.get("sg_id"):
-        return inst["sg_id"]
-    try:
-        sg = aws.instance_security_group_sync(
-            inst["instance_id"],
-            inst.get("region") or DEFAULT_REGION,
-            inst.get("account"),
-        )
-    except Exception as e:
-        log.error("Firewall sg lookup failed | vps=%s err=%r", inst.get("vps_id"), e)
-        return None
-    if sg:
-        vps_db.set_instance_sg(inst["vps_id"], sg)
-        inst["sg_id"] = sg
-        log.info("Firewall sg attached | vps=%s sg=%s", inst.get("vps_id"), sg)
-    return sg
-
-
 async def _ensure_sg_async(inst: dict) -> str | None:
     if inst.get("sg_id"):
         return inst["sg_id"]
@@ -444,7 +425,7 @@ async def firewall_input_handler(update: Update, context: ContextTypes.DEFAULT_T
         f"{pending['direction']} tcp {ports[0]}-{ports[1]} 0.0.0.0/0",
     )
     rules = await _load_rules(inst)
-    rich, plain = render.firewall_content(inst, rules)
+    _, plain = render.firewall_content(inst, rules)
     await msg.reply_text(
         plain, parse_mode="HTML", reply_markup=render.firewall_keyboard(inst["vps_id"])
     )

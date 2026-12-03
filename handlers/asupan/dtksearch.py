@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -10,6 +11,13 @@ import re
 import time
 
 from curl_cffi.requests import AsyncSession
+import structlog
+
+from dtk.core.types import Platform
+from dtk.platforms.tiktok import endpoints, params
+from dtk.platforms.tiktok.params import DEFAULT_PROFILE
+from dtk.signing.base import RequestSpec, StaticFingerprint
+from dtk.signing.native.signer import NativeSigner
 
 log = logging.getLogger(__name__)
 
@@ -27,17 +35,16 @@ BOOT_MAX_TRIES = int(os.getenv("ASUPAN_DTK_BOOT_TRIES", "3"))
 RISK_STATUS_CODES = frozenset({10000, 10101})
 LOGIN_WALL_STATUS = 2483
 
+
 def _quiet_dtk_logging() -> None:
     try:
-        import structlog
-
         structlog.configure(
             wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING),
             logger_factory=structlog.stdlib.LoggerFactory(),
             cache_logger_on_first_use=True,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("[ASUPAN] structlog config failed | err=%r", exc)
 
 
 _quiet_dtk_logging()
@@ -163,12 +170,6 @@ def solve_waf_challenge(html: str) -> dict[str, str]:
 def _bind_signers() -> None:
     if _state.signer is not None:
         return
-    from dataclasses import replace
-    from dtk.core.types import Platform
-    from dtk.platforms.tiktok.params import DEFAULT_PROFILE
-    from dtk.signing.base import StaticFingerprint
-    from dtk.signing.native.signer import NativeSigner
-
     _state.signer = NativeSigner(Platform.TIKTOK)
     _state.fingerprint = StaticFingerprint(user_agent=USER_AGENT)
     _state.profile = replace(
@@ -191,8 +192,8 @@ def _harvest(resp) -> None:
         for key, value in (resp.cookies or {}).items():
             if value:
                 _state.cookies[str(key)] = str(value)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("[ASUPAN] cookie harvest failed | err=%r", exc)
 
 
 async def _boot() -> None:
@@ -232,9 +233,6 @@ async def _boot() -> None:
 
 
 async def _fetch(keyword: str, count: int) -> dict:
-    from dtk.platforms.tiktok import endpoints, params
-    from dtk.signing.base import RequestSpec
-
     _bind_signers()
     await _boot()
 
@@ -390,8 +388,8 @@ async def _reset_session() -> None:
     if session is not None:
         try:
             await session.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("[ASUPAN] session close failed | err=%r", exc)
 
 
 async def close() -> None:

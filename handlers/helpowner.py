@@ -168,7 +168,7 @@ async def helpowner_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not user or not msg:
         return
-    if user.id not in OWNER_ID:
+    if int(user.id) not in OWNER_ID:
         return
 
     await _send_helpowner(
@@ -184,7 +184,7 @@ async def helpowner_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not q or not q.data:
         return
 
-    if not q.from_user or q.from_user.id not in OWNER_ID:
+    if not q.from_user or int(q.from_user.id) not in OWNER_ID:
         try:
             await q.answer("This is not your menu.", show_alert=True)
         except Exception:

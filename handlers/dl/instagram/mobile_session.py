@@ -24,11 +24,6 @@ def _instagrapi_available() -> bool:
     return importlib.util.find_spec("instagrapi") is not None
 
 
-def session_available() -> bool:
-    if not IG_SESSION_ENABLED or not _instagrapi_available():
-        return False
-    return SESSION_PATH.exists()
-
 
 def _build_client():
     from instagrapi import Client

@@ -1,10 +1,14 @@
 import html
 import math
 import time
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from database import vps_db
+
+from . import accounts as accounts_store
 
 from .constants import (
     DEFAULT_REGION,
@@ -31,7 +35,6 @@ def fmt_rp(amount: int) -> str:
 
 
 def _fmt_dt(epoch: float) -> str:
-    from datetime import datetime, timedelta, timezone
     wib = timezone(timedelta(hours=7))
     return datetime.fromtimestamp(epoch, tz=wib).strftime("%d %b %Y %H:%M WIB")
 
@@ -855,8 +858,6 @@ def owner_menu_content(live_summary: dict | None = None) -> tuple[str, str]:
         live_line_html = f"<li>Total EC2 live in AWS: <b>{cnt}</b> across {reg} region(s)</li>"
         live_line_plain = f"\n• Total EC2 live in AWS: {cnt} across {reg} region(s)"
 
-    from . import accounts as accounts_store
-
     acct_rows = accounts_store.describe()
     if acct_rows:
         parts_html = []
@@ -1071,8 +1072,6 @@ def owner_list_content(instances: list[dict], scan_meta: dict | None = None) -> 
 
 
 def _account_label(inst: dict) -> str:
-    from . import accounts as accounts_store
-
     raw = inst.get("account")
     if not raw or raw == "default":
         enabled = accounts_store.base_account_enabled()
@@ -1159,9 +1158,6 @@ def owner_info_content(inst: dict) -> tuple[str, str]:
 def _fmt_ts(value) -> str:
     if value in (None, "", "-"):
         return "-"
-    from datetime import datetime, timezone
-    from zoneinfo import ZoneInfo
-
     if isinstance(value, (int, float)):
         dt = datetime.fromtimestamp(float(value), tz=timezone.utc)
     elif hasattr(value, "tzinfo"):
@@ -1862,8 +1858,6 @@ def owner_price_content() -> tuple[str, str]:
 
 
 def accounts_content(show_secrets: bool = False) -> tuple[str, str]:
-    from . import accounts as accounts_store
-
     rows = accounts_store.describe()
     if not rows:
         rich = (
@@ -1934,8 +1928,6 @@ def accounts_content(show_secrets: bool = False) -> tuple[str, str]:
 
 
 def accounts_keyboard(show_secrets: bool = False) -> InlineKeyboardMarkup:
-    from . import accounts as accounts_store
-
     base_state = "Disable" if accounts_store.base_account_enabled() else "Enable"
     rows = [
         [
@@ -1958,8 +1950,6 @@ def accounts_keyboard(show_secrets: bool = False) -> InlineKeyboardMarkup:
 
 
 def account_detail_content(name: str, show_secrets: bool = False) -> tuple[str, str]:
-    from . import accounts as accounts_store
-
     cfg = accounts_store.get_account(name)
     if not cfg:
         return "<h1>Account Not Found</h1>", "<b>Account Not Found</b>"
@@ -1991,8 +1981,6 @@ def account_detail_content(name: str, show_secrets: bool = False) -> tuple[str, 
 
 
 def account_detail_keyboard(name: str, show_secrets: bool = False) -> InlineKeyboardMarkup:
-    from . import accounts as accounts_store
-
     cfg = accounts_store.get_account(name) or {}
     enabled = bool(cfg.get("enabled", True))
     rows = [
@@ -2127,7 +2115,7 @@ def firewall_pick_keyboard(vps_id: str, direction: str) -> InlineKeyboardMarkup:
 
 def firewall_delete_keyboard(vps_id: str, rules: list[dict]) -> InlineKeyboardMarkup:
     rows = []
-    for idx, r in enumerate(rules):
+    for r in rules:
         direction = "IN" if r.get("direction") == "in" else "OUT"
         rows.append([
             InlineKeyboardButton(

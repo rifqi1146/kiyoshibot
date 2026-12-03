@@ -8,7 +8,6 @@ from utils.rich_search import build_search_content
 from .constants import (
     ACTORS_PER_PAGE,
     CATS_PER_PAGE,
-    LABEL,
     PER_PAGE,
     POPULAR_SHORTCUTS,
     TAGS_PER_PAGE,

@@ -19,7 +19,7 @@ EMBED_HOST_TYPO = {"plamogo.com": "playmogo.com"}
 
 DOOD_IMPERSONATE = ("safari17_0", "firefox133", "chrome")
 
-OUO_BUDGET_MS = int(os.getenv("NEKOPOI_OUO_BUDGET_MS", "20000"))
+OUO_BUDGET_MS = int(os.getenv("NEKOPOI_OUO_BUDGET_MS", "30000"))
 DOOD_BROWSER_BUDGET_MS = int(os.getenv("NEKOPOI_DOOD_BROWSER_BUDGET_MS", "25000"))
 
 SEG_CONCURRENCY = int(os.getenv("NEKOPOI_SEG_CONCURRENCY", "12"))

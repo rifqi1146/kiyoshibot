@@ -6,9 +6,11 @@ from io import BytesIO
 from telegram import InputMediaPhoto
 
 from utils.http import get_http_session
+from utils.menu_lock import message_id_from_send, register_message_owner
 
 from .constants import USER_AGENT
-from .state import _move_message_lock, _set_message_lock, clear_reply_target, get_reply_target, set_reply_target
+from .rich import send_manga_rich
+from .state import set_reply_target
 
 try:
     from PIL import Image
@@ -106,12 +108,12 @@ async def safe_render_page(query, context, img_bytes, caption, keyboard, is_edit
                     media=InputMediaPhoto(media=img_safe, caption=caption, parse_mode="HTML"),
                     reply_markup=keyboard
                 )
-                _set_message_lock(query.message.chat_id, query.message.message_id, owner_id)
+                register_message_owner(query.message.chat_id, query.message.message_id, owner_id)
                 return
             except Exception as e:
                 err = str(e).lower()
                 if "message is not modified" in err:
-                    _set_message_lock(query.message.chat_id, query.message.message_id, owner_id)
+                    register_message_owner(query.message.chat_id, query.message.message_id, owner_id)
                     return
                 retryable = "timeout" in err or "timed out" in err or "temporarily unavailable" in err or "try again" in err
                 if attempt == 0 and retryable:
@@ -144,7 +146,7 @@ async def safe_render_page(query, context, img_bytes, caption, keyboard, is_edit
             reply_markup=keyboard,
             reply_to_message_id=reply_to_message_id,
         )
-        _move_message_lock(query.message.chat_id, query.message.message_id, sent.chat_id, sent.message_id, fallback_user_id=owner_id)
+        register_message_owner(sent.chat_id, sent.message_id, owner_id)
         if reply_to_message_id:
             set_reply_target(sent.chat_id, sent.message_id, reply_to_message_id)
     except Exception as e:
@@ -158,7 +160,7 @@ async def safe_render_page(query, context, img_bytes, caption, keyboard, is_edit
                 reply_markup=keyboard,
                 reply_to_message_id=reply_to_message_id,
             )
-            _move_message_lock(query.message.chat_id, query.message.message_id, sent.chat_id, sent.message_id, fallback_user_id=owner_id)
+            register_message_owner(sent.chat_id, sent.message_id, owner_id)
             if reply_to_message_id:
                 set_reply_target(sent.chat_id, sent.message_id, reply_to_message_id)
         except Exception as send_err:
@@ -166,8 +168,6 @@ async def safe_render_page(query, context, img_bytes, caption, keyboard, is_edit
 
 
 async def send_detail_view(context, chat_id, message_thread_id, rich_html, plain_html, keyboard, owner_id=None, reply_to_message_id=None):
-    from .rich import send_manga_rich
-
     try:
         sent = await send_manga_rich(
             context.bot,
@@ -182,11 +182,7 @@ async def send_detail_view(context, chat_id, message_thread_id, rich_html, plain
         log.error(f"Failed to send manga detail rich message: {e}")
         return None
 
-    msg_id = None
-    if isinstance(sent, dict):
-        msg_id = sent.get("message_id")
-    else:
-        msg_id = getattr(sent, "message_id", None)
+    msg_id = message_id_from_send(sent)
     if msg_id is not None and owner_id is not None:
-        _set_message_lock(chat_id, msg_id, owner_id)
+        register_message_owner(chat_id, msg_id, owner_id)
     return sent

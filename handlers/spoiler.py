@@ -1,13 +1,12 @@
 import logging
 
-log = logging.getLogger(__name__)
-
 from telegram import Update
 from telegram.ext import ContextTypes
 
 from utils.config import OWNER_ID
 from database.spoiler_db import spoiler_db_init, is_spoiler_enabled, set_spoiler
-from database.download_db import is_premium_required
+
+log = logging.getLogger(__name__)
 
 try:
     spoiler_db_init()
@@ -17,7 +16,7 @@ except Exception:
 async def _is_admin_or_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user = update.effective_user
     chat = update.effective_chat
-    if user and user.id in OWNER_ID:
+    if user and int(user.id) in OWNER_ID:
         return True
     if not chat or chat.type not in ("group", "supergroup"):
         return False

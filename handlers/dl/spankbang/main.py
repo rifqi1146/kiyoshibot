@@ -1,21 +1,20 @@
-import os
-import time
-import uuid
-import shutil
-import logging
 import asyncio
+import logging
+import os
+import shutil
+import uuid
 from urllib.parse import urlparse
 
-from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
-from handlers.dl.proc import spawn_process, DEVNULL
+from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
+from handlers.dl.progress import edit_status
+from handlers.dl.utils import FileSizeLimitExceeded, TTLProbeCache, extract_mp3_ffmpeg, sanitize_filename
+
+from . import extractor
 from .constants import SPANKBANG_HOSTS
 
 log = logging.getLogger(__name__)
 
-_VARIANT_CACHE: dict = {}
-_CACHE_TTL = 300.0
-
+_VARIANT_CACHE = TTLProbeCache(300.0)
 _REJECT_SEGMENTS = frozenset(
     {
         "s",
@@ -53,11 +52,6 @@ _REJECT_SEGMENTS = frozenset(
 )
 
 
-def _import_extractor():
-    from . import extractor
-
-    return extractor
-
 
 def is_spankbang_url(url: str) -> bool:
     parsed = urlparse((url or "").strip())
@@ -79,36 +73,13 @@ def is_spankbang_url(url: str) -> bool:
     return len(segments) == 1 and 4 <= len(head) <= 10 and head.isalnum() and any(c.isdigit() for c in head)
 
 
-def _prune_cache():
-    now = time.time()
-    for key in [k for k, v in list(_VARIANT_CACHE.items()) if now - v.get("ts", 0) > _CACHE_TTL]:
-        _VARIANT_CACHE.pop(key, None)
-
-
-def cache_probe(post_url: str, probe: dict) -> None:
-    _prune_cache()
-    _VARIANT_CACHE[(post_url or "").strip()] = {"ts": time.time(), "probe": probe}
-
-
-def peek_probe(post_url: str) -> dict | None:
-    key = (post_url or "").strip()
-    item = _VARIANT_CACHE.get(key)
-    if not item:
-        return None
-    if time.time() - item.get("ts", 0) > _CACHE_TTL:
-        _VARIANT_CACHE.pop(key, None)
-        return None
-    return item.get("probe")
-
-
 def probe_spankbang(raw_url: str) -> dict:
-    ext = _import_extractor()
-    key = ext.canonical_video_url(raw_url)
-    cached = peek_probe(key)
+    key = extractor.canonical_video_url(raw_url)
+    cached = _VARIANT_CACHE.get(key)
     if cached:
         return cached
-    data = ext.scrape_post(key)
-    cache_probe(key, data)
+    data = extractor.scrape_post(key)
+    _VARIANT_CACHE.set(key, data)
     return data
 
 
@@ -128,14 +99,13 @@ async def spankbang_download(
     engine: str | None = None,
 ):
     del has_audio, known_size, user_id, chat_type, strict_adult, engine
-    ext = _import_extractor()
-    url = ext.canonical_video_url(raw_url)
+    url = extractor.canonical_video_url(raw_url)
 
-    probe = peek_probe(url)
+    probe = _VARIANT_CACHE.get(url)
     from_cache = bool(probe)
     if not probe:
-        probe = await asyncio.to_thread(ext.scrape_post, url)
-        cache_probe(url, probe)
+        probe = await asyncio.to_thread(extractor.scrape_post, url)
+        _VARIANT_CACHE.set(url, probe)
 
     title = probe.get("title") or "SpankBang Video"
     variants = probe.get("variants") or []
@@ -159,8 +129,6 @@ async def spankbang_download(
     try:
         notify = bool(status_msg_id)
         if notify and not metadata_ready:
-            from handlers.dl.progress import edit_status
-
             await edit_status(
                 bot,
                 chat_id,
@@ -170,7 +138,7 @@ async def spankbang_download(
             )
 
         try:
-            res = await ext.download_video(
+            res = await extractor.download_video(
                 url=url,
                 format_id=target_var["format_id"],
                 out_path=temp_video,
@@ -186,16 +154,16 @@ async def spankbang_download(
         except Exception:
             if not from_cache:
                 raise
-            _VARIANT_CACHE.pop(url, None)
-            probe = await asyncio.to_thread(ext.scrape_post, url)
-            cache_probe(url, probe)
+            _VARIANT_CACHE.pop(url)
+            probe = await asyncio.to_thread(extractor.scrape_post, url)
+            _VARIANT_CACHE.set(url, probe)
             variants = probe.get("variants") or []
             target_var = next((v for v in variants if v["format_id"] == chosen_fid), None)
             if not target_var and variants:
                 target_var = variants[-1] if fmt_key == "mp3" else variants[0]
             if not target_var:
                 raise RuntimeError("Video format not found.")
-            res = await ext.download_video(
+            res = await extractor.download_video(
                 url=url,
                 format_id=target_var["format_id"],
                 out_path=temp_video,
@@ -208,25 +176,11 @@ async def spankbang_download(
             )
 
         final_path = res["path"]
+        file_prefix = uuid.uuid4().hex[:10]
 
         if fmt_key == "mp3":
-            mp3_path = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp3")
-            ffmpeg_cmd = [
-                "ffmpeg",
-                "-y",
-                "-i",
-                final_path,
-                "-vn",
-                "-c:a",
-                "libmp3lame",
-                "-q:a",
-                "2",
-                mp3_path,
-            ]
-            proc = await spawn_process(*ffmpeg_cmd, stdout=DEVNULL, stderr=DEVNULL)
-            await proc.wait()
-            if proc.returncode != 0 or not os.path.exists(mp3_path):
-                raise RuntimeError("Failed to extract MP3 audio from video.")
+            mp3_path = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp3")
+            await extract_mp3_ffmpeg(final_path, mp3_path)
             return {
                 "path": mp3_path,
                 "title": title,
@@ -235,7 +189,7 @@ async def spankbang_download(
                 "artist": "SpankBang",
             }
 
-        out_video = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp4")
+        out_video = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp4")
         shutil.move(final_path, out_video)
         height = int(target_var.get("height") or 0)
         width = 3840 if height >= 2160 else 1920 if height >= 1080 else 1280 if height >= 720 else 854 if height >= 480 else 426

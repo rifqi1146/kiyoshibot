@@ -1,7 +1,7 @@
 import io
 import functools
 
-from utils.fonts import get_font, get_ui_font, get_ui_mono
+from utils.fonts import get_ui_font, get_ui_mono
 from .formatting import humanize_bytes, humanize_duration, shorten_text, clamp_percent
 
 try:
@@ -45,153 +45,91 @@ def draw_progress_bar(draw, x, y, w, h, pct, bg, fg, radius=None):
             fill_width = w
         draw_rounded_rect(draw, (x, y, x + fill_width, y + h), radius, fill=fg)
 
-def render_dashboard(stats, net_speed=(0.0, 0.0)):
-    if not Image or not ImageDraw or not ImageFont:
-        return None
+def _scale(val: int) -> int:
+    return int(val * 1.5)
 
-    width, height = 1920, 1560
-    scale = 1.5
 
-    def S(val): 
-        return int(val * scale)
+def _draw_right(draw, text, x_base, y, font, fill):
+    w = get_text_width(font, text)
+    draw.text((x_base - w, y), text, font=font, fill=fill)
 
-    text_title = (13, 20, 30)
-    text_body = (51, 65, 85)
-    text_muted = (100, 116, 139)
-    bar_bg = (226, 232, 240)
-    accent = (236, 72, 153)
-    accent_soft = (249, 168, 212)
-    card_border = (216, 224, 238)
 
-    img = Image.new("RGB", (width, height), (244, 247, 251))
-    draw = ImageDraw.Draw(img)
-
-    from PIL import ImageDraw as ID
-    grad = Image.new("RGB", (1, height))
-    for y in range(height):
-        t = y / max(1, height - 1)
-        grad.putpixel((0, y), (
-            int(230 + (255 - 230) * t),
-            int(238 + (255 - 238) * t),
-            int(245 + (255 - 245) * t),
-        ))
-    img.paste(grad.resize((width, height)), (0, 0))
-    draw = ImageDraw.Draw(img)
-
-    font_title = load_font(S(36), weight=700)
-    font_heading = load_font(S(24), weight=600)
-    font_body = load_font(S(18), weight=400)
-    font_mono = load_font(S(18), mono=True)
-    font_small = load_font(S(15), weight=400)
-    font_small_mono = load_font(S(14), mono=True)
-    font_tiny = load_font(S(14), weight=500)
-
-    draw.text((S(40), S(40)), "System Stats", font=font_title, fill=text_title)
-
-    margin = S(40)
-    gap = S(24)
-    col_w = (width - margin * 2 - gap) // 2
-    left_x = margin
-    right_x = margin + col_w + gap
-
-    y1 = S(120)
-    h1 = S(290)
-    y2 = y1 + h1 + gap
-    h2 = S(300)
-    y3 = y2 + h2 + gap
-    h3 = S(230)
-
-    cpu_card = (left_x, y1, left_x + col_w, y1 + h1)
-    sys_card = (right_x, y1, right_x + col_w, y1 + h1)
-    res_card = (left_x, y2, left_x + col_w, y2 + h2)
-    net_card = (right_x, y2, right_x + col_w, y2 + h2)
-    bot_card = (margin, y3, width - margin, y3 + h3)
-
-    for rect in (cpu_card, sys_card, res_card, net_card, bot_card):
-        draw_rounded_rect(draw, rect, S(24), fill=(255, 255, 255), outline=card_border, width=1)
-
-    def draw_right(text, x_base, y, font, fill):
-        w = get_text_width(font, text)
-        draw.text((x_base - w, y), text, font=font, fill=fill)
-
-    cx0, cy0, cx1, cy1 = cpu_card
-    draw.text((cx0 + S(24), cy0 + S(24)), "CPU", font=font_heading, fill=text_title)
-
+def _draw_cpu_card(draw, card, col_w, stats, fonts, colors):
+    cx0, cy0, _, _ = card
+    draw.text((cx0 + _scale(24), cy0 + _scale(24)), "CPU", font=fonts["heading"], fill=colors["title"])
     cpu = stats["cpu"]
     cpu_load = clamp_percent(cpu["load"])
-    
-    draw.text((cx0 + S(24), cy0 + S(76)), "Cores", font=font_body, fill=text_muted)
-    draw.text((cx0 + S(130), cy0 + S(76)), str(cpu['cores']), font=font_body, fill=text_body)
-    
-    draw.text((cx0 + S(24), cy0 + S(108)), "Freq", font=font_body, fill=text_muted)
-    draw.text((cx0 + S(130), cy0 + S(108)), f"{cpu['freq']}", font=font_body, fill=text_body)
+    draw.text((cx0 + _scale(24), cy0 + _scale(76)), "Cores", font=fonts["body"], fill=colors["muted"])
+    draw.text((cx0 + _scale(130), cy0 + _scale(76)), str(cpu["cores"]), font=fonts["body"], fill=colors["body"])
+    draw.text((cx0 + _scale(24), cy0 + _scale(108)), "Freq", font=fonts["body"], fill=colors["muted"])
+    draw.text((cx0 + _scale(130), cy0 + _scale(108)), f"{cpu['freq']}", font=fonts["body"], fill=colors["body"])
+    draw_progress_bar(draw, cx0 + _scale(24), cy0 + _scale(196), col_w - _scale(48), _scale(13), cpu_load, colors["bar_bg"], colors["accent"])
+    draw.text((cx0 + _scale(24), cy0 + _scale(222)), f"Load: {cpu_load:.1f}%", font=fonts["body"], fill=colors["body"])
 
-    draw_progress_bar(draw, cx0 + S(24), cy0 + S(196), col_w - S(48), S(13), cpu_load, bar_bg, accent)
-    draw.text((cx0 + S(24), cy0 + S(222)), f"Load: {cpu_load:.1f}%", font=font_body, fill=text_body)
 
-    sx0, sy0, sx1, sy1 = sys_card
-    draw.text((sx0 + S(24), sy0 + S(24)), "System + Runtime", font=font_heading, fill=text_title)
-
+def _draw_sys_card(draw, card, stats, fonts, colors):
+    sx0, sy0, _, _ = card
+    draw.text((sx0 + _scale(24), sy0 + _scale(24)), "System + Runtime", font=fonts["heading"], fill=colors["title"])
     sysi = stats["sys"]
     runtime = stats["runtime"]
     sys_data = [
-        ("Host", shorten_text(sysi['hostname'], 40)),
-        ("OS", shorten_text(sysi['os'], 40)),
-        ("Kernel", sysi['kernel']),
-        ("Python", sysi['python']),
-        ("Uptime", sysi['uptime']),
-        ("Node", runtime['node']),
-        ("Deno", runtime['deno']),
-        ("yt-dlp", runtime['ytdlp']),
-        ("aria2c", runtime['aria2c']),
-        ("PTB", runtime['ptb']),
+        ("Host", shorten_text(sysi["hostname"], 40)),
+        ("OS", shorten_text(sysi["os"], 40)),
+        ("Kernel", sysi["kernel"]),
+        ("Python", sysi["python"]),
+        ("Uptime", sysi["uptime"]),
+        ("Node", runtime["node"]),
+        ("Deno", runtime["deno"]),
+        ("yt-dlp", runtime["ytdlp"]),
+        ("aria2c", runtime["aria2c"]),
+        ("PTB", runtime["ptb"]),
         ("HTTP", f"aiohttp {runtime['aiohttp']}"),
         ("Core", f"Pillow {runtime['pillow']} • psutil {runtime['psutil']}"),
     ]
-
-    sys_y = sy0 + S(72)
+    sys_y = sy0 + _scale(72)
     for label, val in sys_data:
-        draw.text((sx0 + S(24), sys_y), label, font=font_tiny, fill=text_muted)
-        draw.text((sx0 + S(130), sys_y), f":  {val}", font=font_tiny, fill=text_body)
-        sys_y += S(17)
+        draw.text((sx0 + _scale(24), sys_y), label, font=fonts["tiny"], fill=colors["muted"])
+        draw.text((sx0 + _scale(130), sys_y), f":  {val}", font=fonts["tiny"], fill=colors["body"])
+        sys_y += _scale(17)
 
-    rx0, ry0, rx1, ry1 = res_card
-    draw.text((rx0 + S(24), ry0 + S(24)), "Memory + Disk", font=font_heading, fill=text_title)
-    right_align_x = rx1 - S(24)
+
+def _draw_res_card(draw, card, col_w, stats, fonts, colors):
+    rx0, ry0, rx1, _ = card
+    draw.text((rx0 + _scale(24), ry0 + _scale(24)), "Memory + Disk", font=fonts["heading"], fill=colors["title"])
+    right_align_x = rx1 - _scale(24)
 
     ram = stats["ram"]
     ram_pct = clamp_percent(ram["pct"])
-    draw.text((rx0 + S(24), ry0 + S(70)), "RAM", font=font_body, fill=text_title)
-    draw_right(f"{humanize_bytes(ram['used'])} / {humanize_bytes(ram['total'])}", right_align_x, ry0 + S(70), font_body, text_muted)
-    draw_progress_bar(draw, rx0 + S(24), ry0 + S(98), col_w - S(48), S(13), ram_pct, bar_bg, accent)
-    draw.text((rx0 + S(24), ry0 + S(118)), f"{ram_pct:.1f}%", font=font_small, fill=text_body)
+    draw.text((rx0 + _scale(24), ry0 + _scale(70)), "RAM", font=fonts["body"], fill=colors["title"])
+    _draw_right(draw, f"{humanize_bytes(ram['used'])} / {humanize_bytes(ram['total'])}", right_align_x, ry0 + _scale(70), fonts["body"], colors["muted"])
+    draw_progress_bar(draw, rx0 + _scale(24), ry0 + _scale(98), col_w - _scale(48), _scale(13), ram_pct, colors["bar_bg"], colors["accent"])
+    draw.text((rx0 + _scale(24), ry0 + _scale(118)), f"{ram_pct:.1f}%", font=fonts["small"], fill=colors["body"])
 
     swap = stats["swap"]
     swap_pct = clamp_percent(swap["pct"])
-    draw.text((rx0 + S(24), ry0 + S(156)), "Swap", font=font_body, fill=text_title)
+    draw.text((rx0 + _scale(24), ry0 + _scale(156)), "Swap", font=fonts["body"], fill=colors["title"])
     if int(swap["total"] or 0) > 0:
-        draw_right(f"{humanize_bytes(swap['used'])} / {humanize_bytes(swap['total'])}", right_align_x, ry0 + S(156), font_body, text_muted)
-        draw_progress_bar(draw, rx0 + S(24), ry0 + S(184), col_w - S(48), S(13), swap_pct, bar_bg, accent_soft)
+        _draw_right(draw, f"{humanize_bytes(swap['used'])} / {humanize_bytes(swap['total'])}", right_align_x, ry0 + _scale(156), fonts["body"], colors["muted"])
+        draw_progress_bar(draw, rx0 + _scale(24), ry0 + _scale(184), col_w - _scale(48), _scale(13), swap_pct, colors["bar_bg"], colors["accent_soft"])
     else:
-        draw_right("N/A", right_align_x, ry0 + S(156), font_body, text_muted)
+        _draw_right(draw, "N/A", right_align_x, ry0 + _scale(156), fonts["body"], colors["muted"])
 
     disk = stats["disk"]
     disk_pct = clamp_percent(disk["pct"])
-    draw.text((rx0 + S(24), ry0 + S(224)), "Disk (/)", font=font_body, fill=text_title)
+    draw.text((rx0 + _scale(24), ry0 + _scale(224)), "Disk (/)", font=fonts["body"], fill=colors["title"])
     disk_info = f"{humanize_bytes(disk['used'])} / {humanize_bytes(disk['total'])}   •   Used {disk_pct:.1f}%   •   Free {humanize_bytes(disk['free'])}"
-    draw_right(disk_info, right_align_x, ry0 + S(224), font_small, text_muted)
-    draw_progress_bar(draw, rx0 + S(24), ry0 + S(252), col_w - S(48), S(13), disk_pct, bar_bg, accent)
+    _draw_right(draw, disk_info, right_align_x, ry0 + _scale(224), fonts["small"], colors["muted"])
+    draw_progress_bar(draw, rx0 + _scale(24), ry0 + _scale(252), col_w - _scale(48), _scale(13), disk_pct, colors["bar_bg"], colors["accent"])
 
-    nx0, ny0, nx1, ny1 = net_card
-    draw.text((nx0 + S(24), ny0 + S(24)), "Host Traffic", font=font_heading, fill=text_title)
 
+def _draw_net_card(draw, card, stats, net_speed, fonts, colors):
+    nx0, ny0, nx1, _ = card
+    draw.text((nx0 + _scale(24), ny0 + _scale(24)), "Host Traffic", font=fonts["heading"], fill=colors["title"])
     net = stats["net"]
-    
-    draw.text((nx0 + S(24), ny0 + S(70)), "RX Total", font=font_body, fill=text_muted)
-    draw.text((nx0 + S(140), ny0 + S(70)), str(humanize_bytes(net['rx'])), font=font_body, fill=text_body)
-    
-    draw.text((nx0 + S(24), ny0 + S(102)), "TX Total", font=font_body, fill=text_muted)
-    draw.text((nx0 + S(140), ny0 + S(102)), str(humanize_bytes(net['tx'])), font=font_body, fill=text_body)
+    draw.text((nx0 + _scale(24), ny0 + _scale(70)), "RX Total", font=fonts["body"], fill=colors["muted"])
+    draw.text((nx0 + _scale(140), ny0 + _scale(70)), str(humanize_bytes(net["rx"])), font=fonts["body"], fill=colors["body"])
+    draw.text((nx0 + _scale(24), ny0 + _scale(102)), "TX Total", font=fonts["body"], fill=colors["muted"])
+    draw.text((nx0 + _scale(140), ny0 + _scale(102)), str(humanize_bytes(net["tx"])), font=fonts["body"], fill=colors["body"])
 
     try:
         if isinstance(net_speed, dict):
@@ -205,27 +143,27 @@ def render_dashboard(stats, net_speed=(0.0, 0.0)):
         rxp = min(100.0, max(0.0, (rxps / max_bps) * 100.0))
         txp = min(100.0, max(0.0, (txps / max_bps) * 100.0))
 
-        draw.text((nx0 + S(24), ny0 + S(146)), "Speed", font=font_body, fill=text_title)     
-        draw.text((nx0 + S(24), ny0 + S(174)), "RX/s", font=font_small, fill=text_muted)
-        draw.text((nx0 + S(80), ny0 + S(174)), f"{humanize_bytes(int(rxps))}/s", font=font_small, fill=text_body)
-        draw.text((nx0 + S(24), ny0 + S(200)), "TX/s", font=font_small, fill=text_muted)
-        draw.text((nx0 + S(80), ny0 + S(200)), f"{humanize_bytes(int(txps))}/s", font=font_small, fill=text_body)
+        draw.text((nx0 + _scale(24), ny0 + _scale(146)), "Speed", font=fonts["body"], fill=colors["title"])
+        draw.text((nx0 + _scale(24), ny0 + _scale(174)), "RX/s", font=fonts["small"], fill=colors["muted"])
+        draw.text((nx0 + _scale(80), ny0 + _scale(174)), f"{humanize_bytes(int(rxps))}/s", font=fonts["small"], fill=colors["body"])
+        draw.text((nx0 + _scale(24), ny0 + _scale(200)), "TX/s", font=fonts["small"], fill=colors["muted"])
+        draw.text((nx0 + _scale(80), ny0 + _scale(200)), f"{humanize_bytes(int(txps))}/s", font=fonts["small"], fill=colors["body"])
 
-        bar_x = nx0 + S(64)
-        bar_w = (nx1 - S(24)) - bar_x
-
-        draw.text((nx0 + S(24), ny0 + S(234)), "RX", font=font_small, fill=text_title)
-        draw_progress_bar(draw, bar_x, ny0 + S(236), bar_w, S(12), rxp, bar_bg, accent)
-
-        draw.text((nx0 + S(24), ny0 + S(258)), "TX", font=font_small, fill=text_title)
-        draw_progress_bar(draw, bar_x, ny0 + S(260), bar_w, S(12), txp, bar_bg, accent_soft)
+        bar_x = nx0 + _scale(64)
+        bar_w = (nx1 - _scale(24)) - bar_x
+        draw.text((nx0 + _scale(24), ny0 + _scale(234)), "RX", font=fonts["small"], fill=colors["title"])
+        draw_progress_bar(draw, bar_x, ny0 + _scale(236), bar_w, _scale(12), rxp, colors["bar_bg"], colors["accent"])
+        draw.text((nx0 + _scale(24), ny0 + _scale(258)), "TX", font=fonts["small"], fill=colors["title"])
+        draw_progress_bar(draw, bar_x, ny0 + _scale(260), bar_w, _scale(12), txp, colors["bar_bg"], colors["accent_soft"])
     except Exception:
         pass
 
-    bx0, by0, bx1, by1 = bot_card
+
+def _draw_bot_card(draw, card, right_col_x, stats, fonts, colors):
+    bx0, by0, _, _ = card
     diag = stats.get("diagnostics") or {}
     process = diag.get("process") or {}
-    draw.text((bx0 + S(24), by0 + S(24)), "Bot Process", font=font_heading, fill=text_title)
+    draw.text((bx0 + _scale(24), by0 + _scale(24)), "Bot Process", font=fonts["heading"], fill=colors["title"])
     proc_left = [
         ("Uptime", humanize_duration(process.get("uptime"))),
         ("RSS", humanize_bytes(process.get("rss"))),
@@ -238,12 +176,75 @@ def render_dashboard(stats, net_speed=(0.0, 0.0)):
         ("API mode", str(diag.get("api_mode", "N/A"))),
         ("Quote API", str(diag.get("quote", "N/A"))),
     ]
-    for rows, col_x in ((proc_left, bx0 + S(24)), (proc_right, nx0 + S(24))):
-        row_y = by0 + S(64)
+    for rows, col_x in ((proc_left, bx0 + _scale(24)), (proc_right, right_col_x + _scale(24))):
+        row_y = by0 + _scale(64)
         for label, val in rows:
-            draw.text((col_x, row_y), label, font=font_small, fill=text_muted)
-            draw.text((col_x + S(130), row_y), str(val), font=font_small, fill=text_body)
-            row_y += S(30)
+            draw.text((col_x, row_y), label, font=fonts["small"], fill=colors["muted"])
+            draw.text((col_x + _scale(130), row_y), str(val), font=fonts["small"], fill=colors["body"])
+            row_y += _scale(30)
+
+
+def render_dashboard(stats, net_speed=(0.0, 0.0)):
+    if not Image or not ImageDraw or not ImageFont:
+        return None
+
+    width, height = 1920, 1560
+    colors = {
+        "title": (13, 20, 30),
+        "body": (51, 65, 85),
+        "muted": (100, 116, 139),
+        "bar_bg": (226, 232, 240),
+        "accent": (236, 72, 153),
+        "accent_soft": (249, 168, 212),
+    }
+    card_border = (216, 224, 238)
+
+    img = Image.new("RGB", (width, height), (244, 247, 251))
+    grad = Image.new("RGB", (1, height))
+    for y in range(height):
+        t = y / max(1, height - 1)
+        grad.putpixel((0, y), (
+            int(230 + (255 - 230) * t),
+            int(238 + (255 - 238) * t),
+            int(245 + (255 - 245) * t),
+        ))
+    img.paste(grad.resize((width, height)), (0, 0))
+    draw = ImageDraw.Draw(img)
+
+    fonts = {
+        "title": load_font(_scale(36), weight=700),
+        "heading": load_font(_scale(24), weight=600),
+        "body": load_font(_scale(18), weight=400),
+        "small": load_font(_scale(15), weight=400),
+        "tiny": load_font(_scale(14), weight=500),
+    }
+
+    draw.text((_scale(40), _scale(40)), "System Stats", font=fonts["title"], fill=colors["title"])
+
+    margin = _scale(40)
+    gap = _scale(24)
+    col_w = (width - margin * 2 - gap) // 2
+    left_x = margin
+    right_x = margin + col_w + gap
+
+    y1, h1 = _scale(120), _scale(290)
+    y2, h2 = y1 + h1 + gap, _scale(300)
+    y3, h3 = y2 + h2 + gap, _scale(230)
+
+    cpu_card = (left_x, y1, left_x + col_w, y1 + h1)
+    sys_card = (right_x, y1, right_x + col_w, y1 + h1)
+    res_card = (left_x, y2, left_x + col_w, y2 + h2)
+    net_card = (right_x, y2, right_x + col_w, y2 + h2)
+    bot_card = (margin, y3, width - margin, y3 + h3)
+
+    for rect in (cpu_card, sys_card, res_card, net_card, bot_card):
+        draw_rounded_rect(draw, rect, _scale(24), fill=(255, 255, 255), outline=card_border, width=1)
+
+    _draw_cpu_card(draw, cpu_card, col_w, stats, fonts, colors)
+    _draw_sys_card(draw, sys_card, stats, fonts, colors)
+    _draw_res_card(draw, res_card, col_w, stats, fonts, colors)
+    _draw_net_card(draw, net_card, stats, net_speed, fonts, colors)
+    _draw_bot_card(draw, bot_card, right_x, stats, fonts, colors)
 
     bio = io.BytesIO()
     bio.name = "stats.png"

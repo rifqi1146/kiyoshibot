@@ -7,8 +7,6 @@ UA = (
 
 HTTP_TIMEOUT = 30
 
-FEMDOMVC_HOSTS = ("femdomvc.com", "www.femdomvc.com")
-
 FEMDOMVC_PROGRESS_INTERVAL = float(
     os.getenv("FEMDOMVC_PROGRESS_INTERVAL", "2.5")
 )

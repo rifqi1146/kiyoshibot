@@ -40,7 +40,11 @@ def _ensure_data_dir():
 
 def _get_db():
     _ensure_data_dir()
-    return sqlite3.connect(DB_PATH, timeout=30)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
 
 
 def _init_db():

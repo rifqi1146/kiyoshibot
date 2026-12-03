@@ -2,7 +2,6 @@ import html
 import inspect
 import re
 
-from datetime import datetime, timedelta, timezone
 from telegram import Update
 from telegram.ext import ContextTypes
 

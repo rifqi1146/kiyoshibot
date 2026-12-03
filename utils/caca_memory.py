@@ -27,7 +27,7 @@ def _caca_db_init():
                 p = legacy_path + suf
                 if os.path.exists(p):
                     os.remove(p)
-        except Exception:
+        except OSError:
             pass
 
     con = _connect()

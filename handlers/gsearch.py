@@ -6,6 +6,7 @@ from telegram.ext import ContextTypes
 from handlers.join import require_join_or_block
 from utils.http import get_http_session
 from utils.config import GOOGLE_CSE_ID, GOOGLE_API_KEY
+from utils.menu_lock import guard_callback_owner, register_message_owner
 
 GSEARCH_CACHE = {}
 MAX_GSEARCH_CACHE = 50
@@ -80,6 +81,8 @@ async def gsearch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "ts": time.time(),
     }
     msg = await update.message.reply_text("🔍 Searching on Google...")
+    if user:
+        register_message_owner(msg.chat_id, msg.message_id, user.id)
     ok, res = await google_search(query, 0)
     if not ok:
         return await msg.edit_text(f"Error\n<code>{html.escape(str(res))}</code>", parse_mode="HTML")
@@ -109,6 +112,8 @@ async def gsearch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(parts) != 3 or parts[0] != "gsearch":
         return
     _, a, b = parts
+    if not await guard_callback_owner(q):
+        return
 
     data = GSEARCH_CACHE.get(b if a == "close" else a)
     if data and q.from_user.id != data.get("user"):

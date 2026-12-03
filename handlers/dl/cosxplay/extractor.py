@@ -1,16 +1,15 @@
+import asyncio
+import json
+import logging
 import os
 import re
-import json
-import time
-import asyncio
-import logging
+
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
-
+from handlers.dl.aria2 import download_aria2
 from handlers.dl.constants import MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
-from handlers.dl.progress import TransferStats, edit_status
-
+from handlers.dl.progress import TransferStats
+from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
 from .constants import UA, HTTP_TIMEOUT, COSXPLAY_PROGRESS_INTERVAL
 
 log = logging.getLogger(__name__)
@@ -48,99 +47,98 @@ def _probe_format_size(url: str, session: curl_requests.Session) -> int:
 
 
 def scrape_post(url: str) -> dict:
-    session = curl_requests.Session(impersonate="chrome", headers={"User-Agent": UA})
-    resp = session.get(url, timeout=HTTP_TIMEOUT)
-    
-    if resp.status_code == 404:
-        raise FileNotFoundError(f"Video not found (HTTP 404): {url}")
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code} saat mengakses CosXplay")
-        
-    soup = BeautifulSoup(resp.text, "html.parser")
-    body = soup.find("body")
-    body_classes = body.get("class", []) if body else []
-    if "archive" in body_classes or "category" in body_classes:
-        raise ValueError("URL ini adalah halaman kategori/koleksi, bukan video spesifik.")
-        
-    video_meta = {}
-    for script in soup.find_all("script", type="application/ld+json"):
-        try:
-            data = json.loads(script.string or "")
-            graph = data.get("@graph", [data]) if isinstance(data, dict) else []
-            for item in graph:
-                if isinstance(item, dict) and item.get("@type") == "VideoObject":
-                    video_meta = item
-                    break
-        except Exception:
-            continue
+    with curl_requests.Session(impersonate="chrome", headers={"User-Agent": UA}) as session:
+        resp = session.get(url, timeout=HTTP_TIMEOUT)
 
-    title = video_meta.get("name")
-    if not title:
-        h1 = soup.find("h1")
-        title = h1.get_text(strip=True) if h1 else ""
-        if not title and soup.title:
-            title = re.sub(r"\s*\|\s*CosXplay\.com\s*$", "", soup.title.get_text(strip=True), flags=re.I)
-    title = sanitize_filename(title or "CosXplay Video", 100)
+        if resp.status_code == 404:
+            raise FileNotFoundError(f"Video not found (HTTP 404): {url}")
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code} saat mengakses CosXplay")
 
-    duration = _parse_iso8601_duration(video_meta.get("duration", ""))
+        soup = BeautifulSoup(resp.text, "html.parser")
+        body = soup.find("body")
+        body_classes = body.get("class", []) if body else []
+        if "archive" in body_classes or "category" in body_classes:
+            raise ValueError("URL ini adalah halaman kategori/koleksi, bukan video spesifik.")
 
-    thumbnail = ""
-    if video_meta.get("thumbnailUrl"):
-        t = video_meta["thumbnailUrl"]
-        thumbnail = t[0] if isinstance(t, list) and t else str(t)
-    video_tag = soup.find("video")
-    if not thumbnail and video_tag and video_tag.get("poster"):
-        thumbnail = video_tag.get("poster")
-
-    formats = []
-    seen_urls = set()
-    if video_tag:
-        for src_tag in video_tag.find_all("source"):
-            src = src_tag.get("src")
-            if not src or src in seen_urls:
+        video_meta = {}
+        for script in soup.find_all("script", type="application/ld+json"):
+            try:
+                data = json.loads(script.string or "")
+                graph = data.get("@graph", [data]) if isinstance(data, dict) else []
+                for item in graph:
+                    if isinstance(item, dict) and item.get("@type") == "VideoObject":
+                        video_meta = item
+                        break
+            except Exception:
                 continue
-            seen_urls.add(src)
-            label = "High" if "_high.mp4" in src else ("Low" if "_low.mp4" in src else "Standard")
-            h = 1080 if label == "High" else 240
+
+        title = video_meta.get("name")
+        if not title:
+            h1 = soup.find("h1")
+            title = h1.get_text(strip=True) if h1 else ""
+            if not title and soup.title:
+                title = re.sub(r"\s*\|\s*CosXplay\.com\s*$", "", soup.title.get_text(strip=True), flags=re.I)
+        title = sanitize_filename(title or "CosXplay Video", 100)
+
+        duration = _parse_iso8601_duration(video_meta.get("duration", ""))
+
+        thumbnail = ""
+        if video_meta.get("thumbnailUrl"):
+            t = video_meta["thumbnailUrl"]
+            thumbnail = t[0] if isinstance(t, list) and t else str(t)
+        video_tag = soup.find("video")
+        if not thumbnail and video_tag and video_tag.get("poster"):
+            thumbnail = video_tag.get("poster")
+
+        formats = []
+        seen_urls = set()
+        if video_tag:
+            for src_tag in video_tag.find_all("source"):
+                src = src_tag.get("src")
+                if not src or src in seen_urls:
+                    continue
+                seen_urls.add(src)
+                label = "High" if "_high.mp4" in src else ("Low" if "_low.mp4" in src else "Standard")
+                h = 1080 if label == "High" else 240
+                fsize = _probe_format_size(src, session)
+                formats.append({
+                    "format_id": label.lower(),
+                    "url": src,
+                    "label": label,
+                    "height": h,
+                    "has_audio": True,
+                    "filesize": fsize,
+                    "total_size": fsize,
+                    "ext": "mp4",
+                    "fps": "-",
+                })
+
+        if not formats and video_meta.get("contentUrl"):
+            src = video_meta["contentUrl"]
             fsize = _probe_format_size(src, session)
             formats.append({
-                "format_id": label.lower(),
+                "format_id": "high",
                 "url": src,
-                "label": label,
-                "height": h,
+                "label": "High",
+                "height": 1080,
                 "has_audio": True,
                 "filesize": fsize,
                 "total_size": fsize,
                 "ext": "mp4",
-                "fps": "-"
+                "fps": "-",
             })
 
-    if not formats and video_meta.get("contentUrl"):
-        src = video_meta["contentUrl"]
-        fsize = _probe_format_size(src, session)
-        formats.append({
-            "format_id": "high",
-            "url": src,
-            "label": "High",
-            "height": 1080,
-            "has_audio": True,
-            "filesize": fsize,
-            "total_size": fsize,
-            "ext": "mp4",
-            "fps": "-"
-        })
+        if not formats:
+            raise RuntimeError("No video variants found on this page.")
 
-    if not formats:
-        raise RuntimeError("No video variants found on this page.")
-
-    return {
-        "title": title,
-        "duration": duration,
-        "thumbnail": thumbnail,
-        "variants": formats,
-        "res_list": sorted(formats, key=lambda x: x["height"], reverse=True)
-    }
-
+        return {
+            "title": title,
+            "duration": duration,
+            "thumbnail": thumbnail,
+            "variants": formats,
+            "res_list": sorted(formats, key=lambda x: x["height"], reverse=True),
+        }
 
 async def download_video(url: str, format_id: str, out_path: str, bot, chat_id, status_msg_id, title: str, notify: bool = True):
     post = await asyncio.to_thread(scrape_post, url)
@@ -160,7 +158,6 @@ async def download_video(url: str, format_id: str, out_path: str, bot, chat_id, 
         )
 
     try:
-        from handlers.dl.aria2 import download_aria2
         ok = await download_aria2(
             dl_url, out_path,
             headers=headers, total_size=total_hint,
@@ -178,33 +175,35 @@ async def download_video(url: str, format_id: str, out_path: str, bot, chat_id, 
     def _get():
         resp = curl_requests.get(dl_url, headers=headers, impersonate="chrome", stream=True, timeout=HTTP_TIMEOUT)
         if resp.status_code not in (200, 206):
-            raise RuntimeError(f"HTTP {resp.status_code} saat mengunduh video.")
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP {code} saat mengunduh video.")
         return resp
-        
+
     resp = await asyncio.to_thread(_get)
     try:
         total = int(resp.headers.get("Content-Length") or 0)
     except Exception:
         total = 0
-        
+
     if total > MAX_TG_SIZE:
         resp.close()
-        raise FileSizeLimitExceeded(f"File exceeds 2GB limit ({total/1024**3:.2f} GB). Download canceled.")
-        
+        raise FileSizeLimitExceeded(f"File exceeds 2GB limit ({total / 1024 ** 3:.2f} GB). Download canceled.")
+
     stats = TransferStats(total)
-    
+
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 256):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                stats.sample(stats.downloaded + len(chunk))
-                if stats.downloaded > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
-        resp.close()
-        
+        try:
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    stats.sample(stats.downloaded + len(chunk))
+                    if stats.downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            resp.close()
     if notify and status_msg_id:
         await stats.emit(
             bot=bot, chat_id=chat_id, status_msg_id=status_msg_id,

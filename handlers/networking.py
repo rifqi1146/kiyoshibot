@@ -10,11 +10,12 @@ import asyncio
 from telegram import Update
 from telegram.ext import ContextTypes
 from utils.http import get_http_session
-from utils.rich_msg import Report, edit_rich, send_rich
+from utils.rich_msg import Report, edit_rich
 from urllib.parse import urlparse
 
 _NET_CACHE = {}
 _NET_CACHE_TTL = 300
+
 
 def fmt_date(d):
     if isinstance(d, list):
@@ -100,7 +101,8 @@ async def whoisdomain_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"❌ WHOIS failed: <code>{html.escape(str(e))}</code>",
             parse_mode="HTML"
         )
-        
+
+
 async def ip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         return await update.message.reply_text(
@@ -160,11 +162,11 @@ async def ip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ("AS", data.get("as", "N/A")),
         ])
         rep.add("📍 Location", [
-            ("Country", f"{data.get('country','N/A')} ({data.get('countryCode','')})"),
+            ("Country", f"{data.get('country', 'N/A')} ({data.get('countryCode', '')})"),
             ("Region", data.get("regionName", "N/A")),
             ("City", data.get("city", "N/A")),
             ("ZIP", data.get("zip", "N/A")),
-            ("Coords", f"{data.get('lat','N/A')}, {data.get('lon','N/A')}"),
+            ("Coords", f"{data.get('lat', 'N/A')}, {data.get('lon', 'N/A')}"),
         ])
         rep.add("🕐 Timezone", [
             ("Timezone", data.get("timezone", "N/A")),
@@ -184,7 +186,7 @@ async def ip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"❌ Error: <code>{html.escape(str(e))}</code>",
             parse_mode="HTML"
         )
-        
+
 
 async def domain_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
@@ -278,12 +280,14 @@ async def domain_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• {html.escape(ns)}" for ns in info["nameservers"][:5]
         )
     await edit_rich(loading.get_bot(), loading.chat_id, loading.message_id, rich_html, plain_html)
-    
+
+
 def _cache_cleanup():
     now = time.time()
     expired = [k for k, v in list(_NET_CACHE.items()) if now - v[0] > _NET_CACHE_TTL]
     for k in expired:
         _NET_CACHE.pop(k, None)
+
 
 def _cache_get(key: str):
     _cache_cleanup()
@@ -295,6 +299,7 @@ def _cache_get(key: str):
         _NET_CACHE.pop(key, None)
         return None
     return val
+
 
 def _cache_set(key: str, val):
     _cache_cleanup()
@@ -498,49 +503,7 @@ def _fmt_bool(x):
     return "Yes" if x else "No"
 
 
-async def net_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    if not msg:
-        return
-
-    if not context.args:
-        text = (
-            "<b>NET</b>\n\n"
-            "<b>Usage:</b>\n"
-            "• <code>/net 8.8.8.8</code>\n"
-            "• <code>/net google.com</code>\n"
-            "• <code>/net https://example.com/path</code>\n"
-            "• <code>/net 1.1.1.1:443</code>\n"
-        )
-        return await msg.reply_text(text, parse_mode="HTML")
-
-    raw = " ".join(context.args).strip()
-    _, host, port = _extract_host_port(raw)
-    if not host:
-        return await msg.reply_text("Input invalid.", parse_mode="HTML")
-
-    loading = await msg.reply_text(
-        f"<b>Analyzing:</b> <code>{html.escape(host)}</code>",
-        parse_mode="HTML"
-    )
-
-    target_is_ip = _is_ip(host)
-    ips_v4, ips_v6 = ([], [])
-    ptr = None
-
-    if target_is_ip:
-        ptr = await _reverse_ptr(host)
-        ip_for_geo = host
-    else:
-        ips_v4, ips_v6 = await _resolve_ips(host)
-        ip_for_geo = (ips_v4[0] if ips_v4 else (ips_v6[0] if ips_v6 else None))
-
-    ip_info = await _fetch_ip_info(ip_for_geo) if ip_for_geo else None
-    httpfp = await _fetch_http_fingerprint(host, port) if not target_is_ip else None
-    w = await _fetch_whois_domain(host) if not target_is_ip else None
-
-    rep = Report("🛰 NET Report", host, aside="DNS + IP + HTTP + WHOIS")
-
+def _populate_net_report(rep: Report, raw: str, host: str, port, target_is_ip: bool, ptr, ips_v4, ips_v6, ip_for_geo, ip_info, httpfp, w):
     basic = [("Input", raw), ("Host", host)]
     if port:
         basic.append(("Port", str(port)))
@@ -554,28 +517,24 @@ async def net_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         basic.append(("AAAA", ", ".join(ips_v6[:6]) if ips_v6 else "Not found"))
     rep.add("🔎 Basic", basic)
 
-    if ip_for_geo:
-        if isinstance(ip_info, dict) and ip_info.get("error"):
-            rep.add("🌍 IP / ASN", [("IP API", str(ip_info.get("error")))])
-        elif isinstance(ip_info, dict) and ip_info.get("status") == "success":
-            geo_rows = [
-                ("IP", ip_info.get("query")),
-                ("ISP", ip_info.get("isp", "N/A")),
-                ("Org", ip_info.get("org", "N/A")),
-                ("AS", ip_info.get("as", "N/A")),
-                ("Location", f"{ip_info.get('country','N/A')} ({ip_info.get('countryCode','')}) / {ip_info.get('regionName','N/A')} / {ip_info.get('city','N/A')}"),
-                ("Timezone", f"{ip_info.get('timezone','N/A')} (UTC {ip_info.get('offset','N/A')})"),
-            ]
-            rev = ip_info.get("reverse")
-            if rev:
-                geo_rows.append(("Reverse", str(rev)))
-            geo_rows.append((
-                "Flags",
-                f"Mobile={_fmt_bool(ip_info.get('mobile'))}, Proxy={_fmt_bool(ip_info.get('proxy'))}, Hosting={_fmt_bool(ip_info.get('hosting'))}",
-            ))
-            rep.add("🌍 IP / ASN", geo_rows)
-        else:
-            rep.add("🌍 IP / ASN", [("Status", "Not available")])
+    if ip_for_geo and isinstance(ip_info, dict) and ip_info.get("error"):
+        rep.add("🌍 IP / ASN", [("IP API", str(ip_info.get("error")))])
+    elif ip_for_geo and isinstance(ip_info, dict) and ip_info.get("status") == "success":
+        geo_rows = [
+            ("IP", ip_info.get("query")),
+            ("ISP", ip_info.get("isp", "N/A")),
+            ("Org", ip_info.get("org", "N/A")),
+            ("AS", ip_info.get("as", "N/A")),
+            ("Location", f"{ip_info.get('country', 'N/A')} ({ip_info.get('countryCode', '')}) / {ip_info.get('regionName', 'N/A')} / {ip_info.get('city', 'N/A')}"),
+            ("Timezone", f"{ip_info.get('timezone', 'N/A')} (UTC {ip_info.get('offset', 'N/A')})"),
+        ]
+        if ip_info.get("reverse"):
+            geo_rows.append(("Reverse", str(ip_info.get("reverse"))))
+        geo_rows.append((
+            "Flags",
+            f"Mobile={_fmt_bool(ip_info.get('mobile'))}, Proxy={_fmt_bool(ip_info.get('proxy'))}, Hosting={_fmt_bool(ip_info.get('hosting'))}",
+        ))
+        rep.add("🌍 IP / ASN", geo_rows)
     else:
         rep.add("🌍 IP / ASN", [("Status", "Not available")])
 
@@ -603,11 +562,7 @@ async def net_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif http_r.get("err"):
                 rep.add("🌐 HTTP", [("Error", http_r.get("err"))])
         cf_hint = None
-        if (https_r.get("cf_ray") or "").strip():
-            cf_hint = "Cloudflare"
-        elif (https_r.get("server") or "").lower() == "cloudflare":
-            cf_hint = "Cloudflare"
-        elif (http_r.get("server") or "").lower() == "cloudflare":
+        if (https_r.get("cf_ray") or "").strip() or (https_r.get("server") or "").lower() == "cloudflare" or (http_r.get("server") or "").lower() == "cloudflare":
             cf_hint = "Cloudflare"
         if cf_hint:
             rep.add("🛡 CDN / WAF", [("Provider", cf_hint)])
@@ -616,10 +571,7 @@ async def net_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rep.add("📋 WHOIS", [("Error", str(w.get("error")))])
     elif w and not isinstance(w, dict):
         ns = getattr(w, "name_servers", None)
-        if isinstance(ns, list):
-            ns_text = "\n".join(f"• {html.escape(str(n))}" for n in ns[:8])
-        else:
-            ns_text = html.escape(str(ns)) if ns else "Not available"
+        ns_text = "\n".join(f"• {html.escape(str(n))}" for n in ns[:8]) if isinstance(ns, list) else (html.escape(str(ns)) if ns else "Not available")
         email_val = getattr(w, "emails", None)
         if isinstance(email_val, list):
             email_val = email_val[0] if email_val else None
@@ -635,6 +587,46 @@ async def net_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
         rep.add_text("<b>Name Servers:</b>\n" + ns_text)
 
+
+async def net_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+
+    if not context.args:
+        text = (
+            "<b>NET</b>\n\n"
+            "<b>Usage:</b>\n"
+            "• <code>/net 8.8.8.8</code>\n"
+            "• <code>/net google.com</code>\n"
+            "• <code>/net https://example.com/path</code>\n"
+            "• <code>/net 1.1.1.1:443</code>\n"
+        )
+        return await msg.reply_text(text, parse_mode="HTML")
+
+    raw = " ".join(context.args).strip()
+    _, host, port = _extract_host_port(raw)
+    if not host:
+        return await msg.reply_text("Input invalid.", parse_mode="HTML")
+
+    loading = await msg.reply_text(f"<b>Analyzing:</b> <code>{html.escape(host)}</code>", parse_mode="HTML")
+
+    target_is_ip = _is_ip(host)
+    ips_v4, ips_v6 = ([], [])
+    ptr = None
+    if target_is_ip:
+        ptr = await _reverse_ptr(host)
+        ip_for_geo = host
+    else:
+        ips_v4, ips_v6 = await _resolve_ips(host)
+        ip_for_geo = ips_v4[0] if ips_v4 else (ips_v6[0] if ips_v6 else None)
+
+    ip_info = await _fetch_ip_info(ip_for_geo) if ip_for_geo else None
+    httpfp = await _fetch_http_fingerprint(host, port) if not target_is_ip else None
+    w = await _fetch_whois_domain(host) if not target_is_ip else None
+
+    rep = Report("🛰 NET Report", host, aside="DNS + IP + HTTP + WHOIS")
+    _populate_net_report(rep, raw, host, port, target_is_ip, ptr, ips_v4, ips_v6, ip_for_geo, ip_info, httpfp, w)
     rich_html, plain_html = rep.build()
 
     if len(plain_html) > 4096:
@@ -647,4 +639,3 @@ async def net_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(p, parse_mode="HTML", disable_web_page_preview=True)
     else:
         await edit_rich(loading.get_bot(), loading.chat_id, loading.message_id, rich_html, plain_html)
-        

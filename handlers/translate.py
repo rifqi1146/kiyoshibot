@@ -7,8 +7,8 @@ from deep_translator import GoogleTranslator
 DEFAULT_LANG = "en"
 
 VALID_LANGS = {
-    "en","id","ja","ko","zh","fr","de","es","it","ru","ar","hi","pt","tr",
-    "vi","th","ms","nl","pl","uk","sv","fi"
+    "en", "id", "ja", "ko", "zh", "fr", "de", "es", "it", "ru", "ar", "hi", "pt", "tr",
+    "vi", "th", "ms", "nl", "pl", "uk", "sv", "fi"
 }
 
 LANG_NAMES = {
@@ -60,6 +60,7 @@ LANG_FLAGS = {
     "sv": "🇸🇪",
     "fi": "🇫🇮",
 }
+
 
 async def trlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["<b>Supported Languages</b>\n"]

@@ -2,7 +2,7 @@ import logging
 import math
 import re
 import time
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
@@ -26,7 +26,6 @@ def canonical_base(site: dict) -> str:
         r = _http().get(base, headers={"User-Agent": UA}, timeout=HTTP_TIMEOUT, allow_redirects=True)
         final = str(getattr(r, "url", "") or "")
         if final:
-            from urllib.parse import urlsplit
             parts = urlsplit(final)
             if parts.scheme and parts.netloc:
                 base = f"{parts.scheme}://{parts.netloc}"

@@ -2,26 +2,34 @@ import re
 import html
 from typing import List
 
+
 def bold(text: str) -> str:
     return f"<b>{html.escape(text)}</b>"
+
 
 def italic(text: str) -> str:
     return f"<i>{html.escape(text)}</i>"
 
+
 def underline(text: str) -> str:
     return f"<u>{html.escape(text)}</u>"
+
 
 def code(text: str) -> str:
     return f"<code>{html.escape(text)}</code>"
 
+
 def pre(text: str) -> str:
     return f"<pre>{html.escape(text)}</pre>"
+
 
 def mono(text: str) -> str:
     return f"<tt>{html.escape(text)}</tt>"
 
+
 def link(label: str, url: str) -> str:
     return f'<a href="{html.escape(url)}">{html.escape(label)}</a>'
+
 
 def split_message(text: str, max_length: int = 4000) -> List[str]:
     if len(text) <= max_length:
@@ -72,6 +80,7 @@ def split_message(text: str, max_length: int = 4000) -> List[str]:
             final_chunks.append(chunk)
 
     return final_chunks
+
 
 _PH = "\ue000"
 
@@ -256,8 +265,6 @@ def sanitize_markdown(text: str) -> str:
         text = text.rstrip() + "\n```"
     return text.strip()
 
-
-import re
 
 _RICH_ALLOWED = {
     "h1", "h2", "h3", "p", "b", "strong", "i", "em", "u", "s", "code", "pre",

@@ -11,23 +11,18 @@ from bs4 import BeautifulSoup
 
 from handlers.dl.constants import MAX_TG_SIZE
 from handlers.dl.utils import (
-    sanitize_filename,
-    progress_bar,
-    format_size,
-    format_speed,
-    format_eta,
     FileSizeLimitExceeded,
+    extract_mp3_ffmpeg_sync,
+    progress_bar,
+    sanitize_filename,
 )
 from handlers.dl.progress import (
-    render_progress_text,
-    edit_status,
-    log_progress,
-    log_done,
-    TransferStats,
     PROGRESS_EDIT_INTERVAL,
     PROGRESS_LOG_INTERVAL,
+    TransferStats,
+    edit_status,
+    render_progress_text,
 )
-
 log = logging.getLogger(__name__)
 
 UA = (
@@ -52,16 +47,6 @@ async def _safe_edit_status(bot, chat_id, status_msg_id, text: str):
     )
     return 0.0
 
-
-def _flood_wait(error) -> float:
-    text = str(error or "")
-    m = re.search(r"[Rr]etr[yY] in (\d+)", text)
-    if m:
-        return float(m.group(1))
-    m = re.search(r"(\d+(?:\.\d+)?)\s*seconds", text)
-    if m:
-        return float(m.group(1))
-    return 0.0
 
 
 def _progress_text(title: str, downloaded: int, total: int, speed_bps: float, eta_seconds: float | None) -> str:
@@ -306,35 +291,37 @@ async def download_to_file(
             url, headers=headers, impersonate="chrome", timeout=_HTTP_TIMEOUT, stream=True,
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"Failed to download Pawchive ({resp.status_code})")
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"Failed to download Pawchive ({code})")
         return resp
 
     resp = await asyncio.to_thread(_get)
     total = _content_length(resp)
     if total > MAX_TG_SIZE:
+        resp.close()
         raise FileSizeLimitExceeded(
             f"File exceeds 2GB limit ({total / 1024 / 1024 / 1024:.2f} GB). Download canceled."
         )
 
     status = {"downloaded": 0}
     stats = TransferStats(total)
-    started = time.monotonic()
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 256):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                status["downloaded"] += len(chunk)
-                if status["downloaded"] > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
         try:
-            resp.close()
-        except Exception:
-            pass
-
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    status["downloaded"] += len(chunk)
+                    if status["downloaded"] > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
     if notify:
         await _safe_edit_status(bot, chat_id, status_msg_id, _progress_text(title, 0, total, 0.0, None))
 
@@ -404,16 +391,7 @@ def download_thumb(url: str, out_path: str) -> str | None:
 
 
 def extract_audio(src_path: str, out_path: str) -> str:
-    import subprocess
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-i", src_path, "-vn", "-acodec", "libmp3lame", "-q:a", "2", out_path,
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=600)
-    if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
-        raise RuntimeError(f"ffmpeg failed: {(res.stderr or '').strip()[-400:]}")
-    return out_path
-
+    return extract_mp3_ffmpeg_sync(src_path, out_path, timeout=600, error_msg="ffmpeg failed")
 
 def _album_interval(total: int) -> float:
     if total <= 5:

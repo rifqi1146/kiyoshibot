@@ -19,7 +19,7 @@ from handlers.dl.progress import (
     edit_status,
     render_progress_text,
 )
-from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
+from handlers.dl.utils import FileSizeLimitExceeded, extract_mp3_ffmpeg_sync, sanitize_filename
 
 from .constants import (
     EMBED_HOST_MARKERS,
@@ -55,7 +55,8 @@ def scrape_post(url: str) -> dict:
     if not POST_RE.match((url or "").strip()):
         raise ValueError(f"Bukan URL post simontok.study: {url}")
 
-    r = _new_session().get(url.strip(), timeout=HTTP_TIMEOUT)
+    with _new_session() as session:
+        r = session.get(url.strip(), timeout=HTTP_TIMEOUT)
     if r.status_code == 404:
         raise FileNotFoundError(f"Video not found (HTTP 404): {url}")
     if r.status_code != 200:
@@ -99,51 +100,52 @@ def resolve_hls(embed_url: str) -> dict:
     origin = _origin(embed_url)
     last_err = None
     for attempt in range(2):
-        session = _new_session()
-        try:
-            r = session.get(embed_url, timeout=HTTP_TIMEOUT,
-                            headers={"Referer": "https://simontok.study/"})
-            if r.status_code != 200:
-                raise RuntimeError(f"GET embed HTTP {r.status_code}")
+        with _new_session() as session:
+            try:
+                r = session.get(embed_url, timeout=HTTP_TIMEOUT,
+                                headers={"Referer": "https://simontok.study/"})
+                if r.status_code != 200:
+                    raise RuntimeError(f"GET embed HTTP {r.status_code}")
 
-            m = PX_RE.search(r.text)
-            if not m:
-                raise RuntimeError("window.__PX not found on embed page")
-            px = json.loads(m.group(1))
-            if not px.get("n") or not px.get("d"):
-                raise RuntimeError("embed config has no nonce/ciphertext")
+                m = PX_RE.search(r.text)
+                if not m:
+                    raise RuntimeError("window.__PX not found on embed page")
+                px = json.loads(m.group(1))
+                if not px.get("n") or not px.get("d"):
+                    raise RuntimeError("embed config has no nonce/ciphertext")
 
-            key = _fetch_pk(session, origin, px["n"], embed_url)
-            blob = base64.b64decode(px["d"])
-            if len(blob) <= 28:
-                raise RuntimeError("ciphertext embed terlalu pendek")
-            iv, ct, tag = blob[:12], blob[12:-16], blob[-16:]
-            plain = AES.new(key, AES.MODE_GCM, nonce=iv).decrypt_and_verify(ct, tag)
-            player = json.loads(plain.decode("utf-8"))
+                key = _fetch_pk(session, origin, px["n"], embed_url)
+                blob = base64.b64decode(px["d"])
+                if len(blob) <= 28:
+                    raise RuntimeError("ciphertext embed terlalu pendek")
+                iv, ct, tag = blob[:12], blob[12:-16], blob[-16:]
+                plain = AES.new(key, AES.MODE_GCM, nonce=iv).decrypt_and_verify(ct, tag)
+                player = json.loads(plain.decode("utf-8"))
 
-            file_url = player.get("file") or player.get("key") or ""
-            if not file_url:
-                raise RuntimeError("player config has no file/key")
-            if file_url.startswith("/"):
-                file_url = origin + file_url
-            return {
-                "m3u8_url": file_url,
-                "poster": player.get("image") or "",
-                "origin": origin,
-            }
-        except Exception as e:
-            last_err = e
-            log.debug("resolve_hls attempt=%s failed | origin=%s err=%r", attempt + 1, origin, e)
-            time.sleep(1.0)
+                file_url = player.get("file") or player.get("key") or ""
+                if not file_url:
+                    raise RuntimeError("player config has no file/key")
+                if file_url.startswith("/"):
+                    file_url = origin + file_url
+                return {
+                    "m3u8_url": file_url,
+                    "poster": player.get("image") or "",
+                    "origin": origin,
+                }
+            except Exception as e:
+                last_err = e
+                log.debug("resolve_hls attempt=%s failed | origin=%s err=%r", attempt + 1, origin, e)
+                time.sleep(1.0)
     raise RuntimeError(f"Failed to open Simontok player config ({last_err})")
 
 
 def parse_segments(m3u8_url: str, referer: str) -> dict:
-    r = _new_session().get(
-        m3u8_url,
-        timeout=HTTP_TIMEOUT,
-        headers={"Referer": referer, "Accept": "application/vnd.apple.mpegurl,*/*"},
-    )
+    with _new_session() as session:
+        r = session.get(
+            m3u8_url,
+            timeout=HTTP_TIMEOUT,
+            headers={"Referer": referer, "Accept": "application/vnd.apple.mpegurl,*/*"},
+        )
     if r.status_code != 200:
         raise RuntimeError(f"GET m3u8 HTTP {r.status_code}")
     if "#EXT-X-KEY" in r.text:
@@ -169,7 +171,6 @@ def parse_segments(m3u8_url: str, referer: str) -> dict:
         raise RuntimeError("No segments in playlist")
 
     return {"segments": segs, "duration": int(duration)}
-
 
 def _download_one_segment(url: str, referer: str, out_path: str) -> int:
     headers = {"User-Agent": UA, "Referer": referer}
@@ -284,18 +285,7 @@ def concat_segments(seg_files: list, out_path: str, work_dir: str) -> str:
 
 
 def extract_audio(src_path: str, out_path: str) -> str:
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error", "-i", src_path,
-        "-vn", "-acodec", "libmp3lame", "-q:a", "2", out_path,
-    ]
-    try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, timeout=FFMPEG_TIMEOUT)
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"ffmpeg timeout setelah {FFMPEG_TIMEOUT}s") from e
-    if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
-        raise RuntimeError(f"ffmpeg failed: {(res.stderr or '').strip()[-400:]}")
-    return out_path
+    return extract_mp3_ffmpeg_sync(src_path, out_path, timeout=FFMPEG_TIMEOUT, error_msg="ffmpeg failed")
 
 
 def has_video_stream(path: str) -> bool:

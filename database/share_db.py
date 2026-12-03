@@ -1,8 +1,12 @@
+import logging
 import os
 import time
 import sqlite3
 
+log = logging.getLogger(__name__)
+
 SHARE_DB = "data/shared_media.sqlite3"
+
 
 def _connect():
     os.makedirs("data", exist_ok=True)
@@ -11,9 +15,10 @@ def _connect():
         con.execute("PRAGMA journal_mode=WAL;")
         con.execute("PRAGMA synchronous=NORMAL;")
         con.execute("PRAGMA busy_timeout=30000;")
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as e:
+        log.warning("Failed to set PRAGMA for %s: %r", SHARE_DB, e)
     return con
+
 
 def init_share_db():
     con = _connect()
@@ -30,6 +35,7 @@ def init_share_db():
     finally:
         con.close()
 
+
 def save_share(share_id: str, chat_id: int, message_id: int):
     init_share_db()
     con = _connect()
@@ -41,6 +47,7 @@ def save_share(share_id: str, chat_id: int, message_id: int):
         con.commit()
     finally:
         con.close()
+
 
 def get_share(share_id: str):
     init_share_db()

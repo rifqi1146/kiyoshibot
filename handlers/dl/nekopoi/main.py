@@ -1,27 +1,20 @@
-import os
-import time
-import uuid
-import shutil
-import logging
 import asyncio
+import logging
+import os
+import shutil
+import uuid
 from urllib.parse import urlparse, urlsplit
 
-from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
+from bs4 import BeautifulSoup
+from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
+from handlers.dl.utils import FileSizeLimitExceeded, TTLProbeCache, sanitize_filename
 
-from .constants import EMBED_HOST_STREAMPOI, EMBED_HOST_DOOD
+from . import extractor
+from .constants import EMBED_HOST_DOOD, EMBED_HOST_STREAMPOI
 
 log = logging.getLogger(__name__)
 
-_VARIANT_CACHE: dict = {}
-_CACHE_TTL = 300.0
-
-
-def _import_extractor():
-    from . import extractor
-    return extractor
-
-
+_VARIANT_CACHE = TTLProbeCache(300.0)
 def is_nekopoi_url(url: str) -> bool:
     parsed = urlparse((url or "").strip())
     host = (parsed.hostname or "").lower()
@@ -30,27 +23,6 @@ def is_nekopoi_url(url: str) -> bool:
     if host not in ("nekopoi.care", "nekopoi.best", "nekopoi.pw", "nekopoi.win"):
         return False
     return bool((parsed.path or "").strip("/"))
-
-
-def _prune_cache():
-    now = time.time()
-    for key in [k for k, v in list(_VARIANT_CACHE.items()) if now - v.get("ts", 0) > _CACHE_TTL]:
-        _VARIANT_CACHE.pop(key, None)
-
-
-def cache_probe(post_url: str, probe: dict) -> None:
-    _prune_cache()
-    _VARIANT_CACHE[(post_url or "").strip()] = {"ts": time.time(), "probe": probe}
-
-
-def peek_probe(post_url: str) -> dict | None:
-    item = _VARIANT_CACHE.get((post_url or "").strip())
-    if not item:
-        return None
-    if time.time() - item.get("ts", 0) > _CACHE_TTL:
-        _VARIANT_CACHE.pop((post_url or "").strip(), None)
-        return None
-    return item.get("probe")
 
 
 def _dedup_by_height(variants: list) -> list:
@@ -71,10 +43,6 @@ def _dedup_by_height(variants: list) -> list:
 
 def _list_download_hosts(html_text: str) -> list[str]:
     try:
-        from bs4 import BeautifulSoup
-    except Exception:
-        return []
-    try:
         soup = BeautifulSoup(html_text or "", "html.parser")
     except Exception:
         return []
@@ -91,15 +59,13 @@ def _list_download_hosts(html_text: str) -> list[str]:
 
 
 def probe_nekopoi(raw_url: str) -> dict:
-    ext = _import_extractor()
-    post = ext.scrape_post(raw_url)
+    post = extractor.scrape_post(raw_url)
     title = sanitize_filename(post.get("title") or "Nekopoi", 100)
     embeds = post.get("embeds") or []
     if not embeds:
         raise RuntimeError("No embed stream on Nekopoi page")
 
     def scrape_pixeldrain_variants(html_text: str) -> list:
-        from bs4 import BeautifulSoup
         soup = BeautifulSoup(html_text, "html.parser")
         out_vars = []
         for row in soup.find_all(class_="nk-download-row"):
@@ -117,8 +83,8 @@ def probe_nekopoi(raw_url: str) -> dict:
             mp4_hrefs = [a["href"] for a in row.find_all("a", href=True)
                          if "mp4upload" in a.get_text(strip=True).lower()]
 
-            hrefs = [u for u in hrefs if not ext.shortener_dead(u)]
-            mp4_hrefs = [u for u in mp4_hrefs if not ext.shortener_dead(u)]
+            hrefs = [u for u in hrefs if not extractor.shortener_dead(u)]
+            mp4_hrefs = [u for u in mp4_hrefs if not extractor.shortener_dead(u)]
 
             if not hrefs and not mp4_hrefs:
                 continue
@@ -154,15 +120,6 @@ def probe_nekopoi(raw_url: str) -> dict:
                 })
         return out_vars
 
-    def _resolve_pixeldrain(ouo_url: str) -> tuple[str, int]:
-        bypassed = ext.resolve_shortener(ouo_url)
-        if not bypassed or "pixeldrain.com/u/" not in bypassed:
-            return "", 0
-        pid = bypassed.split("/u/")[-1].split("?")[0].split("/")[0]
-        api_url = f"https://pixeldrain.com/api/file/{pid}"
-        sz = ext._probe_direct_size(api_url, {"User-Agent": ext.UA})
-        return api_url, sz
-
     primary_err = None
     last_err = None
     hls_variants: list = []
@@ -174,8 +131,8 @@ def probe_nekopoi(raw_url: str) -> dict:
             continue
         log.info("Nekopoi try HLS | embed=%s", emb)
         try:
-            master = ext.probe_stream(emb, referer=raw_url)
-            variants = _dedup_by_height(ext.list_resolutions(master))
+            master = extractor.probe_stream(emb, referer=raw_url)
+            variants = _dedup_by_height(extractor.list_resolutions(master))
             if not variants:
                 raise RuntimeError("No resolution variants in Nekopoi playlist")
             for v in variants:
@@ -198,7 +155,7 @@ def probe_nekopoi(raw_url: str) -> dict:
         if not is_dood:
             continue
         try:
-            info = ext.probe_doodstream(emb, referer=raw_url)
+            info = extractor.probe_doodstream(emb, referer=raw_url)
         except Exception as e:
             log.debug("DoodStream embed failed | embed=%s err=%r", emb, e)
             continue
@@ -278,7 +235,7 @@ def probe_nekopoi(raw_url: str) -> dict:
             "variants": variants,
             "res_list": res_list,
         }
-        cache_probe(raw_url, probe)
+        _VARIANT_CACHE.set(raw_url, probe)
         return probe
 
     if primary_err is None:
@@ -316,17 +273,15 @@ async def nekopoi_download(
     engine: str | None = None,
 ):
     del has_audio, known_size, engine
-    ext = _import_extractor()
     work_dir = os.path.join(TMP_DIR, f"neko_{uuid.uuid4().hex[:10]}")
     os.makedirs(work_dir, exist_ok=True)
     final_path = None
     try:
-        probe = peek_probe(raw_url)
+        probe = _VARIANT_CACHE.get(raw_url)
         if not probe:
             if not metadata_ready:
-                await ext.safe_edit_status(bot, chat_id, status_msg_id, "<b>Scraping Nekopoi...</b>")
+                await extractor.safe_edit_status(bot, chat_id, status_msg_id, "<b>Scraping Nekopoi...</b>")
             probe = await asyncio.to_thread(probe_nekopoi, raw_url)
-
         variants = probe.get("variants") or []
         if not variants:
             raise RuntimeError("No stream variants on Nekopoi page")
@@ -350,49 +305,59 @@ async def nekopoi_download(
                 "height": chosen.get("height"),
                 "size": 0,
             })
+        for v in sorted(
+            variants,
+            key=lambda x: (
+                0 if x.get("type") == "doodstream_direct" else (1 if x.get("type") == "hls" else 2),
+                -int(x.get("height") or 0),
+            ),
+        ):
+            if v and v not in candidates:
+                candidates.append(v)
 
         final_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex}_nekopoi.mp4")
         last_err: Exception | None = None
         for cand in candidates:
             ctype = cand.get("type") or ""
-            log.info("Nekopoi attempt src=%s url=%s", ctype, cand.get("url"))
+            cand_label = f"{int(cand.get('height') or 0)}p" if cand.get("height") else label
+            log.info("Nekopoi attempt src=%s label=%s url=%s", ctype, cand_label, cand.get("url"))
             try:
                 if ctype == "doodstream_direct":
                     headers = {
-                        "User-Agent": ext.UA,
+                        "User-Agent": extractor.UA,
                         "Referer": cand.get("referer") or "",
                     }
-                    await ext.download_direct_mp4(
+                    await extractor.download_direct_mp4(
                         cand["url"], final_path, bot, chat_id, status_msg_id,
-                        title, label, headers, total_size=int(cand.get("size") or 0),
+                        title, cand_label, headers, total_size=int(cand.get("size") or 0),
                     )
                 elif ctype in ("pixeldrain_ouo", "mp4upload_ouo"):
                     direct_url = ""
-                    src_headers: dict = {"User-Agent": ext.UA}
+                    src_headers: dict = {"User-Agent": extractor.UA}
                     src_size = 0
-                    bypassed = await asyncio.to_thread(ext.resolve_shortener, cand["url"])
+                    bypassed = await asyncio.to_thread(extractor.resolve_shortener, cand["url"])
                     if bypassed and "pixeldrain.com/u/" in bypassed:
                         pid = bypassed.split("/u/")[-1].split("?")[0].split("/")[0]
                         direct_url = f"https://pixeldrain.com/api/file/{pid}"
-                        src_headers = {"User-Agent": ext.UA}
-                        src_size = await asyncio.to_thread(ext._probe_direct_size, direct_url, {"User-Agent": ext.UA})
+                        src_headers = {"User-Agent": extractor.UA}
+                        src_size = await asyncio.to_thread(extractor._probe_direct_size, direct_url, {"User-Agent": extractor.UA})
                         log.info("Nekopoi Pixeldrain ready | pid=%s size=%s", pid, src_size)
                     elif bypassed and "mp4upload.com" in bypassed:
-                        cdn, _sz = await asyncio.to_thread(ext.mp4upload_to_direct_cdn, bypassed)
+                        cdn, _sz = await asyncio.to_thread(extractor.mp4upload_to_direct_cdn, bypassed)
                         if cdn:
                             direct_url = cdn
-                            src_headers = {"User-Agent": ext.UA, "Referer": "https://www.mp4upload.com/"}
+                            src_headers = {"User-Agent": extractor.UA, "Referer": "https://www.mp4upload.com/"}
                             src_size = int(_sz or 0)
                             log.info("Nekopoi Mp4Upload ready | cdn=%s size=%s", cdn, _sz)
                     if not direct_url:
                         raise RuntimeError(f"Shortener did not resolve to a file host ({bypassed})")
-                    await ext.download_direct_mp4(
+                    await extractor.download_direct_mp4(
                         direct_url, final_path, bot, chat_id, status_msg_id,
-                        title, label, src_headers, total_size=src_size,
+                        title, cand_label, src_headers, total_size=src_size,
                     )
                 else:
-                    await ext.download_variant(
-                        cand["url"], final_path, bot, chat_id, status_msg_id, title, label,
+                    await extractor.download_variant(
+                        cand["url"], final_path, bot, chat_id, status_msg_id, title, cand_label,
                     )
                 size = os.path.getsize(final_path)
                 if size > MAX_TG_SIZE:

@@ -19,7 +19,7 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not msg:
         return
-    if not user or user.id not in OWNER_ID:
+    if not user or int(user.id) not in OWNER_ID:
         return
 
     (stats, net_speed), diagnostics = await asyncio.gather(

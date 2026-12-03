@@ -6,6 +6,7 @@ import asyncio
 import logging
 
 from . import dtksearch
+from .tiktokapi import search_videos as _vendor_search
 
 log = logging.getLogger(__name__)
 
@@ -41,8 +42,6 @@ def _map_vendor(payload: dict) -> list[dict]:
 
 
 def _vendor_search_sync(keyword: str) -> list[dict]:
-    from .tiktokapi import search_videos as _vendor_search
-
     return _map_vendor(_vendor_search(keyword))
 
 

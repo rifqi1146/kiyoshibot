@@ -2,6 +2,7 @@ import logging
 import math
 import re
 import time
+from urllib.parse import quote_plus
 
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
@@ -156,7 +157,6 @@ def _collect_pages(first_url: str, page_tmpl: str, max_items: int) -> list[dict]
 
 
 def search(query: str, max_items: int = MAX_RESULTS) -> list[dict]:
-    from urllib.parse import quote_plus
     slug = quote_plus((query or "").strip())
     first = http_get(f"{BASE_URL}/?s={slug}")
     if not _has_results(first):

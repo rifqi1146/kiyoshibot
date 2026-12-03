@@ -1,12 +1,12 @@
-import os
-import sys
-import shutil
-import logging
 import asyncio
+import logging
+import os
+import subprocess
 
 from .constants import MAX_TG_SIZE
+from .proc import resolve_aria2
 from .progress import TransferStats
-
+from .utils import FileSizeLimitExceeded
 log = logging.getLogger(__name__)
 
 DEFAULT_CONNS = int(os.getenv("ARIA2_CONNS", "16"))
@@ -15,7 +15,6 @@ _ARIA2_PATH: str | None = None
 
 
 def _resolve_aria2() -> str | None:
-    from .proc import resolve_aria2
     found = resolve_aria2()
     global _ARIA2_PATH
     if _ARIA2_PATH is None:
@@ -25,11 +24,6 @@ def _resolve_aria2() -> str | None:
         else:
             log.warning("aria2c not found; download will use streaming")
     return found
-
-
-def aria2_available() -> bool:
-    return _resolve_aria2() is not None
-
 
 async def download_aria2(
     url: str,
@@ -76,29 +70,38 @@ async def download_aria2(
     for k, v in (headers or {}).items():
         if v:
             cmd.extend(["--header", f"{k}: {v}"])
-    cmd.append(url)
+    cmd.extend(["--", url])
 
-    async def _run_once(conns: int) -> tuple[int, bytes]:
+    def _cleanup_partial() -> None:
+        for p in (out_path, out_path + ".aria2"):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+    async def _run_once(conns: int) -> tuple[int, bytes, bool, bool]:
         c = list(cmd)
         for i, a in enumerate(c):
             if a.startswith("--max-connection-per-server="):
                 c[i] = f"--max-connection-per-server={conns}"
             elif a.startswith("--split="):
                 c[i] = f"--split={conns}"
-        import subprocess as _sp
         proc = await asyncio.to_thread(
-            _sp.Popen,
+            subprocess.Popen,
             c,
-            stdout=_sp.DEVNULL,
-            stderr=_sp.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         started = loop.time()
+        aborted = {"size_exceeded": False, "timed_out": False}
 
         async def _poll():
             while proc.returncode is None:
                 if timeout and (loop.time() - started) > timeout:
+                    aborted["timed_out"] = True
                     try:
                         proc.kill()
                     except Exception:
@@ -108,6 +111,7 @@ async def download_aria2(
                     cur = os.path.getsize(out_path)
                     stats.sample(cur)
                     if cur > MAX_TG_SIZE:
+                        aborted["size_exceeded"] = True
                         try:
                             proc.kill()
                         except Exception:
@@ -131,36 +135,37 @@ async def download_aria2(
             await poll
         except asyncio.CancelledError:
             pass
-        return (proc.returncode if proc.returncode is not None else -1), (stderr_b or b"")
+        return (
+            proc.returncode if proc.returncode is not None else -1,
+            stderr_b or b"",
+            aborted["size_exceeded"],
+            aborted["timed_out"],
+        )
 
     stats = TransferStats(total_size)
 
-    rc, stderr_b = await _run_once(n)
-    if rc != 0 and rc < 0 and n > 4:
+    rc, stderr_b, size_exceeded, timed_out = await _run_once(n)
+    if size_exceeded:
+        _cleanup_partial()
+        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+    if rc != 0 and rc < 0 and not timed_out and n > 4:
         log.info("aria2c crash (signal %s), retry koneksi=8 | url=%s", -rc, url[:80])
-        for _p in (out_path, out_path + ".aria2"):
-            try:
-                if os.path.exists(_p):
-                    os.remove(_p)
-            except OSError:
-                pass
+        _cleanup_partial()
         stats = TransferStats(total_size)
-        rc, stderr_b = await _run_once(min(8, n))
+        rc, stderr_b, size_exceeded, timed_out = await _run_once(min(8, n))
+        if size_exceeded:
+            _cleanup_partial()
+            raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
 
-    if rc != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+    if rc != 0 or timed_out or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
         err = stderr_b.decode("utf-8", errors="ignore").strip()
         log.warning("aria2c failed, falling back to streaming | code=%s err=%s", rc, err[:200])
-        for p in (out_path, out_path + ".aria2"):
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except OSError:
-                pass
+        _cleanup_partial()
         return False
 
     final = os.path.getsize(out_path)
     if final > MAX_TG_SIZE:
-        from .utils import FileSizeLimitExceeded
+        _cleanup_partial()
         raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
     stats.sample(final)
     if notify and status_msg_id:

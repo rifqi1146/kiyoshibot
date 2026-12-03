@@ -10,7 +10,6 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-# Detect Package Manager
 if command -v apt-get >/dev/null 2>&1; then
     PM="apt"
 elif command -v dnf >/dev/null 2>&1; then
@@ -28,7 +27,7 @@ else
     exit 1
 fi
 
-echo "[1/6] Installing system dependencies using $PM..."
+echo "[1/7] Installing system dependencies using $PM..."
 
 case "$PM" in
     apt)
@@ -53,7 +52,7 @@ case "$PM" in
 esac
 
 echo
-echo "[2/6] Installing Node.js..."
+echo "[2/7] Installing Node.js..."
 
 if ! command -v node >/dev/null 2>&1; then
     case "$PM" in
@@ -81,7 +80,7 @@ else
 fi
 
 echo
-echo "[3/6] Installing Deno..."
+echo "[3/7] Installing Deno..."
 
 if ! command -v deno >/dev/null 2>&1; then
   curl -fsSL https://deno.land/install.sh | sh
@@ -92,7 +91,7 @@ else
 fi
 
 echo
-echo "[4/6] Installing Speedtest Ookla..."
+echo "[4/7] Installing Speedtest Ookla..."
 
 if ! command -v speedtest >/dev/null 2>&1; then
   ARCH=$(uname -m)
@@ -127,7 +126,7 @@ BUILD_LOCAL_BOT_API=$(echo "$BUILD_LOCAL_BOT_API" | tr '[:lower:]' '[:upper:]')
 
 if [[ "$BUILD_LOCAL_BOT_API" == "Y" ]]; then
   echo
-  echo "[5/6] Building local Telegram Bot API..."
+  echo "[5/7] Building local Telegram Bot API..."
 
   if [ ! -d "telegram-bot-api" ]; then
     git clone --recursive https://github.com/tdlib/telegram-bot-api.git
@@ -149,11 +148,11 @@ if [[ "$BUILD_LOCAL_BOT_API" == "Y" ]]; then
   echo "✔ Local Telegram Bot API build successfully"
 else
   echo
-  echo "[5/6] Skipping local Telegram Bot API build..."
+  echo "[5/7] Skipping local Telegram Bot API build..."
 fi
 
 echo
-echo "[6/6] Creating virtual environment..."
+echo "[6/7] Creating virtual environment..."
 
 if command -v python3 >/dev/null 2>&1; then
     PYTHON_CMD="python3"

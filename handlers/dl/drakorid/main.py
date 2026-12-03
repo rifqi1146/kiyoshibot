@@ -1,21 +1,20 @@
-import os
-import time
-import uuid
-import shutil
-import logging
 import asyncio
+import logging
+import os
+import shutil
+import uuid
 from urllib.parse import urlparse
 
-from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
-from .constants import DRAKORID_HOSTS
+from handlers.dl.constants import TMP_DIR
+from handlers.dl.progress import edit_status
+from handlers.dl.utils import TTLProbeCache, extract_mp3_ffmpeg, sanitize_filename
+
 from . import extractor
+from .constants import DRAKORID_HOSTS
 
 log = logging.getLogger(__name__)
 
-_PROBE_CACHE: dict = {}
-_CACHE_TTL = 300.0
-
+_PROBE_CACHE = TTLProbeCache(300.0)
 
 def is_drakorid_url(url: str) -> bool:
     parsed = urlparse((url or "").strip())
@@ -28,30 +27,10 @@ def is_drakorid_url(url: str) -> bool:
     return any(path.startswith(prefix) for prefix in ("nonton/", "download-streaming/", "watch-streaming/"))
 
 
-def _prune_cache():
-    now = time.time()
-    for key in [k for k, v in list(_PROBE_CACHE.items()) if now - v.get("ts", 0) > _CACHE_TTL]:
-        _PROBE_CACHE.pop(key, None)
-
-
-def cache_probe(post_url: str, probe: dict) -> None:
-    _prune_cache()
-    _PROBE_CACHE[(post_url or "").strip()] = {"ts": time.time(), "probe": probe}
-
-
-def peek_probe(post_url: str) -> dict | None:
-    item = _PROBE_CACHE.get((post_url or "").strip())
-    if not item:
-        return None
-    if time.time() - item.get("ts", 0) > _CACHE_TTL:
-        _PROBE_CACHE.pop((post_url or "").strip(), None)
-        return None
-    return item.get("probe")
-
 
 def probe_drakorid(raw_url: str, episode: int | None = None) -> dict:
     url = (raw_url or "").strip()
-    cached = peek_probe(url)
+    cached = _PROBE_CACHE.get(url)
     if cached and (episode is None or cached.get("episode") == episode):
         return cached
 
@@ -76,7 +55,7 @@ def probe_drakorid(raw_url: str, episode: int | None = None) -> dict:
         "variants": variants,
         "res_list": sorted(variants, key=lambda x: x["height"], reverse=True),
     }
-    cache_probe(url, res)
+    _PROBE_CACHE.set(url, res)
     return res
 
 
@@ -95,11 +74,10 @@ async def drakorid_download(
     del has_audio, known_size
     url = (raw_url or "").strip()
 
-    probe = peek_probe(url)
+    probe = _PROBE_CACHE.get(url)
     if not probe or (episode is not None and probe.get("episode") != episode):
         probe = await asyncio.to_thread(probe_drakorid, url, episode=episode)
-        cache_probe(url, probe)
-
+        _PROBE_CACHE.set(url, probe)
     title = probe.get("title") or "Drakor.id Video"
     variants = probe.get("variants") or []
     chosen_fid = (format_id or "").strip().lower()
@@ -117,7 +95,6 @@ async def drakorid_download(
     try:
         notify = bool(status_msg_id)
         if notify and not metadata_ready:
-            from handlers.dl.progress import edit_status
             await edit_status(
                 bot, chat_id, status_msg_id,
                 f"<b>Downloading {title}...</b>", label="Drakor.id",
@@ -137,23 +114,10 @@ async def drakorid_download(
 
         final_path = res["path"]
 
+        file_prefix = uuid.uuid4().hex[:10]
         if fmt_key == "mp3":
-            mp3_path = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp3")
-            ffmpeg_cmd = [
-                "ffmpeg", "-y", "-i", final_path,
-                "-vn", "-c:a", "libmp3lame", "-q:a", "2",
-                mp3_path,
-            ]
-            import subprocess as _sp
-            proc = await asyncio.to_thread(
-                _sp.Popen,
-                ffmpeg_cmd,
-                stdout=_sp.DEVNULL,
-                stderr=_sp.DEVNULL,
-            )
-            await asyncio.to_thread(proc.wait)
-            if proc.returncode != 0 or not os.path.exists(mp3_path):
-                raise RuntimeError("Failed to extract MP3 audio from video.")
+            mp3_path = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp3")
+            await extract_mp3_ffmpeg(final_path, mp3_path)
             return {
                 "path": mp3_path,
                 "title": title,
@@ -162,7 +126,7 @@ async def drakorid_download(
                 "artist": "Drakor.id",
             }
 
-        out_video = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp4")
+        out_video = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp4")
         shutil.move(final_path, out_video)
         height = target_var.get("height", 720)
         width = 1280 if height >= 720 else (854 if height >= 480 else 640)

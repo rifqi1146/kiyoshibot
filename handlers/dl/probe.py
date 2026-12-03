@@ -1,10 +1,21 @@
-import shutil
-import subprocess
 import asyncio
 import json
 import logging
+import subprocess
+
+from .anichin.main import probe_anichin
 from .constants import COOKIES_PATH
+from .cosxplay.main import probe_cosxplay
+from .darknessporn.main import probe_darknessporn
+from .drakorid.main import probe_drakorid
+from .moviebox.main import probe_moviebox
+from .nekopoi.main import probe_nekopoi
+from .spankbang.main import probe_spankbang
+from .thisvid.main import is_thisvid_url, probe_thisvid
+from .utils import host_from_url as _host, host_matches_domain as _host_match
+from .youtube.community import is_youtube_post_url, is_youtube_shorts_url
 from .ytdlp import YT_SAFE_EXTRACTOR_ARGS, resolve_bin, resolve_js_runtime
+
 log = logging.getLogger(__name__)
 
 YTDLP_RESOLUTION_DOMAINS = (
@@ -14,10 +25,6 @@ YTDLP_RESOLUTION_DOMAINS = (
     "xhamster.com",
     "xnxx.com",
 )
-
-from .utils import host_from_url as _host, host_matches_domain as _host_match
-from .youtube.community import is_youtube_post_url, is_youtube_shorts_url
-
 def supports_ytdlp_resolution(url: str) -> bool:
     if is_youtube_post_url(url):
         return False
@@ -67,9 +74,7 @@ def supports_spankbang_resolution(url: str) -> bool:
     return _host_match(host, "spankbang.com") or _host_match(host, "spankbang.party")
 
 def supports_thisvid_resolution(url: str) -> bool:
-    from .thisvid.main import is_thisvid_url
     return is_thisvid_url(url)
-
 def supports_resolution_picker(url: str) -> bool:
     return (
         supports_ytdlp_resolution(url)
@@ -82,9 +87,6 @@ def supports_resolution_picker(url: str) -> bool:
         or supports_spankbang_resolution(url)
         or supports_thisvid_resolution(url)
     )
-
-def supports_both_resolution_engines(url: str) -> bool:
-    return False
 
 def _format_size(num: int) -> str:
     try:
@@ -154,7 +156,7 @@ def _probe_resolutions_sync(url: str) -> list[dict]:
     if js_rt:
         cmd += ["--js-runtimes", js_rt]
 
-    cmd += ["--no-playlist", "-J", url]
+    cmd += ["--no-playlist", "-J", "--", url]
     log.info("yt-dlp probe start | url=%s cookies=%s", url, "yes" if "--cookies" in cmd else "no")
     log.info("yt-dlp probe command | %s", " ".join(cmd))
 
@@ -302,85 +304,26 @@ def _probe_resolutions_sync(url: str) -> list[dict]:
     return out
 
 
-async def get_resolutions(url: str, engine: str | None = None) -> list[dict]:
-    res, _ = await get_resolutions_detailed(url, engine=engine)
-    return res
-
-
 async def get_resolutions_detailed(url: str, engine: str | None = None) -> tuple[list[dict], str | None]:
     chosen = (engine or "").strip().lower()
-
-    if chosen == "nekopoi" or (not chosen and supports_nekopoi_resolution(url)):
-        try:
-            from .nekopoi.main import probe_nekopoi
-            probe = await asyncio.to_thread(probe_nekopoi, url)
-            return (probe.get("res_list") or []), None
-        except Exception as e:
-            log.warning("Nekopoi probe failed | url=%s err=%r", url, e)
-            return [], str(e)
-
-    if chosen == "cosxplay" or (not chosen and supports_cosxplay_resolution(url)):
-        try:
-            from .cosxplay.main import probe_cosxplay
-            probe = await asyncio.to_thread(probe_cosxplay, url)
-            return (probe.get("res_list") or []), None
-        except Exception as e:
-            log.warning("CosXplay probe failed | url=%s err=%r", url, e)
-            return [], str(e)
-
-    if chosen == "darknessporn" or (not chosen and supports_darknessporn_resolution(url)):
-        try:
-            from .darknessporn.main import probe_darknessporn
-            probe = await asyncio.to_thread(probe_darknessporn, url)
-            return (probe.get("res_list") or []), None
-        except Exception as e:
-            log.warning("DarknessPorn probe failed | url=%s err=%r", url, e)
-            return [], str(e)
-
-    if chosen == "drakorid" or (not chosen and supports_drakorid_resolution(url)):
-        try:
-            from .drakorid.main import probe_drakorid
-            probe = await asyncio.to_thread(probe_drakorid, url)
-            return (probe.get("res_list") or []), None
-        except Exception as e:
-            log.warning("Drakor.id probe failed | url=%s err=%r", url, e)
-            return [], str(e)
-
-    if chosen == "anichin" or (not chosen and supports_anichin_resolution(url)):
-        try:
-            from .anichin.main import probe_anichin
-            probe = await asyncio.to_thread(probe_anichin, url)
-            return (probe.get("res_list") or []), None
-        except Exception as e:
-            log.warning("Anichin probe failed | url=%s err=%r", url, e)
-            return [], str(e)
-
-    if chosen == "moviebox" or (not chosen and supports_moviebox_resolution(url)):
-        try:
-            from .moviebox.main import probe_moviebox
-            probe = await asyncio.to_thread(probe_moviebox, url)
-            return (probe.get("res_list") or []), None
-        except Exception as e:
-            log.warning("MovieBox probe failed | url=%s err=%r", url, e)
-            return [], str(e)
-
-    if chosen == "spankbang" or (not chosen and supports_spankbang_resolution(url)):
-        try:
-            from .spankbang.main import probe_spankbang
-            probe = await asyncio.to_thread(probe_spankbang, url)
-            return (probe.get("res_list") or []), None
-        except Exception as e:
-            log.warning("SpankBang probe failed | url=%s err=%r", url, e)
-            return [], str(e)
-
-    if chosen == "thisvid" or (not chosen and supports_thisvid_resolution(url)):
-        try:
-            from .thisvid.main import probe_thisvid
-            probe = await asyncio.to_thread(probe_thisvid, url)
-            return (probe.get("res_list") or []), None
-        except Exception as e:
-            log.warning("ThisVid probe failed | url=%s err=%r", url, e)
-            return [], str(e)
+    probes = (
+        ("nekopoi", supports_nekopoi_resolution, probe_nekopoi, "Nekopoi"),
+        ("cosxplay", supports_cosxplay_resolution, probe_cosxplay, "CosXplay"),
+        ("darknessporn", supports_darknessporn_resolution, probe_darknessporn, "DarknessPorn"),
+        ("drakorid", supports_drakorid_resolution, probe_drakorid, "Drakor.id"),
+        ("anichin", supports_anichin_resolution, probe_anichin, "Anichin"),
+        ("moviebox", supports_moviebox_resolution, probe_moviebox, "MovieBox"),
+        ("spankbang", supports_spankbang_resolution, probe_spankbang, "SpankBang"),
+        ("thisvid", supports_thisvid_resolution, probe_thisvid, "ThisVid"),
+    )
+    for eng_name, check_fn, probe_fn, label in probes:
+        if chosen == eng_name or (not chosen and check_fn(url)):
+            try:
+                probe = await asyncio.to_thread(probe_fn, url)
+                return (probe.get("res_list") or []), None
+            except Exception as e:
+                log.warning("%s probe failed | url=%s err=%r", label, url, e)
+                return [], str(e)
 
     if chosen and chosen != "ytdlp":
         log.warning("Unsupported resolution engine ignored | url=%s engine=%s", url, chosen)

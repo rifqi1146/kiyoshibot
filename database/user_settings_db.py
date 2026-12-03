@@ -1,5 +1,9 @@
+import logging
+import sqlite3
 import time
 from database.db import db_session
+
+log = logging.getLogger(__name__)
 
 USER_SETTINGS_DB = "data/user_settings.sqlite3"
 
@@ -14,6 +18,7 @@ DEFAULT_SETTINGS = {
 }
 
 _INIT_DONE = False
+
 
 def init_user_settings_db():
     global _INIT_DONE
@@ -41,10 +46,11 @@ def init_user_settings_db():
                 con.execute("ALTER TABLE user_settings ADD COLUMN silent_download INTEGER NOT NULL DEFAULT 0")
             if "tiktok_slideshow" not in cols:
                 con.execute("ALTER TABLE user_settings ADD COLUMN tiktok_slideshow TEXT NOT NULL DEFAULT 'ask'")
-        except Exception:
-            pass
+        except sqlite3.Error as e:
+            log.debug("user_settings migration skipped: %r", e)
         con.commit()
     _INIT_DONE = True
+
 
 def _ensure_user(con, user_id: int):
     now = float(time.time())
@@ -65,6 +71,7 @@ def _ensure_user(con, user_id: int):
     ))
     con.commit()
 
+
 def get_user_settings(user_id: int) -> dict:
     init_user_settings_db()
     with db_session(USER_SETTINGS_DB) as con:
@@ -75,7 +82,7 @@ def get_user_settings(user_id: int) -> dict:
             WHERE user_id=?
             LIMIT 1
         """, (int(user_id),)).fetchone()
-        
+
         if not row:
             return dict(DEFAULT_SETTINGS)
         return {
@@ -88,6 +95,7 @@ def get_user_settings(user_id: int) -> dict:
             "tiktok_slideshow": str(row[6] or "ask"),
         }
 
+
 def set_force_autodl(user_id: int, enabled: bool):
     init_user_settings_db()
     with db_session(USER_SETTINGS_DB) as con:
@@ -98,6 +106,7 @@ def set_force_autodl(user_id: int, enabled: bool):
             WHERE user_id=?
         """, (1 if enabled else 0, float(time.time()), int(user_id)))
         con.commit()
+
 
 def set_autodl_format(user_id: int, value: str):
     value = str(value or "ask").lower().strip()
@@ -113,10 +122,11 @@ def set_autodl_format(user_id: int, value: str):
         """, (value, float(time.time()), int(user_id)))
         con.commit()
 
+
 def set_youtube_resolution(user_id: int, value: int):
     try:
         value = int(value)
-    except Exception:
+    except (TypeError, ValueError):
         value = 0
     if value not in (0, 360, 480, 720, 1080):
         value = 0
@@ -129,6 +139,7 @@ def set_youtube_resolution(user_id: int, value: int):
             WHERE user_id=?
         """, (value, float(time.time()), int(user_id)))
         con.commit()
+
 
 def set_youtube_download_engine(user_id: int, value: str):
     value = str(value or "sonzai").lower().strip()
@@ -144,6 +155,7 @@ def set_youtube_download_engine(user_id: int, value: str):
         """, (value, float(time.time()), int(user_id)))
         con.commit()
 
+
 def set_music_format(user_id: int, value: str):
     value = str(value or "flac").lower().strip()
     if value not in ("flac", "mp3"):
@@ -158,6 +170,7 @@ def set_music_format(user_id: int, value: str):
         """, (value, float(time.time()), int(user_id)))
         con.commit()
 
+
 def set_silent_download(user_id: int, enabled: bool):
     init_user_settings_db()
     with db_session(USER_SETTINGS_DB) as con:
@@ -168,6 +181,7 @@ def set_silent_download(user_id: int, enabled: bool):
             WHERE user_id=?
         """, (1 if enabled else 0, float(time.time()), int(user_id)))
         con.commit()
+
 
 def set_tiktok_slideshow(user_id: int, value: str):
     value = str(value or "ask").lower().strip()

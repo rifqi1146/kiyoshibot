@@ -1,11 +1,15 @@
 import asyncio
 import html as html_lib
+import logging
+import os
 import time
 from typing import AsyncIterator
 from telegram import Bot
 
 from .rich_common import is_message_not_modified, post_rich_multipart
-from .text import strip_code_wrapper
+from .text import convert_bullets, strip_code_wrapper
+
+log = logging.getLogger(__name__)
 
 DEFAULT_DRAFT_INTERVAL = 0.8
 DEFAULT_THINKING_HINT = "Thinking..."
@@ -23,8 +27,8 @@ def draft_html(text: str, hint: str | None = None) -> str:
         return draft_thinking_md(hint)
     return f"{body}\n\n{draft_thinking_md(hint)}"
 
+
 def draft_markdown(text: str, hint: str | None = None) -> str:
-    from utils.text import convert_bullets
     body = convert_bullets((text or "").strip())
     if not body:
         return draft_thinking_md(hint)
@@ -104,8 +108,8 @@ async def stream_to_draft(
                     rich_html=build(acc, thinking_hint) if html_mode else None,
                 )
                 last_sent = now
-            except Exception:
-                pass
+            except Exception as e:
+                log.debug("send_draft failed during stream | err=%r", e)
     if acc:
         try:
             await send_draft(
@@ -113,8 +117,8 @@ async def stream_to_draft(
                 message_thread_id, can_stop, is_rtl,
                 rich_html=build(acc, thinking_hint) if html_mode else None,
             )
-        except Exception:
-            pass
+        except Exception as e:
+            log.debug("send_draft final flush failed | err=%r", e)
     return acc
 
 
@@ -206,6 +210,7 @@ _VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".m4v")
 
 _MAX_RICH_ATTACHMENTS = 50
 
+
 def _media_block(
     kind: str,
     path: str | None,
@@ -215,9 +220,7 @@ def _media_block(
     index: int,
     attach: list,
 ) -> dict:
-    import os as _os
-
-    local = path if path and _os.path.isfile(path) else None
+    local = path if path and os.path.isfile(path) else None
     media: dict = {
         "type": kind,
         "media": f"attach://f{index}" if local else (path or ""),
@@ -225,7 +228,7 @@ def _media_block(
     if local:
         attach.append((f"f{index}", local))
     if kind == "video":
-        if thumb and _os.path.isfile(thumb):
+        if thumb and os.path.isfile(thumb):
             attach.append((f"t{index}", thumb))
             media["thumbnail"] = f"attach://t{index}"
         for key in ("width", "height", "duration"):
@@ -240,6 +243,7 @@ def _media_block(
         media["has_spoiler"] = True
     return {"type": kind, kind: media}
 
+
 async def send_rich_media_group(
     bot: Bot,
     chat_id: int,
@@ -253,7 +257,6 @@ async def send_rich_media_group(
     reply_to_message_id: int | None = None,
     reply_markup=None,
 ):
-    import os as _os
     attach: list[tuple[str, str]] = []
     slides: list[dict] = []
     for index, raw in enumerate(items):
@@ -261,7 +264,7 @@ async def send_rich_media_group(
         path = item.get("path")
         kind = str(item.get("type") or "").strip().lower()
         if kind not in ("photo", "video"):
-            ext = _os.path.splitext(str(path or "").lower())[1]
+            ext = os.path.splitext(str(path or "").lower())[1]
             kind = "video" if ext in _VIDEO_EXTS else "photo"
         slides.append(
             _media_block(

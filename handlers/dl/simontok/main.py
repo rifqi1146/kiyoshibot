@@ -1,9 +1,9 @@
+import asyncio
+import logging
 import os
 import shutil
-import logging
-import asyncio
+import uuid
 from urllib.parse import urlparse
-
 from handlers.dl.constants import TMP_DIR
 from handlers.dl.progress import edit_status
 from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
@@ -73,18 +73,17 @@ async def simontok_download(
             raise RuntimeError("Failed to merge video (empty file)")
 
         out_ext = "mp3" if fmt_key == "mp3" else "mp4"
-        final_path = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.{out_ext}")
+        final_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex[:10]}_{sanitize_filename(title, 80)}.{out_ext}")
         if fmt_key == "mp3":
             await asyncio.to_thread(ext.extract_audio, tmp_mp4, final_path)
             result = {"path": final_path, "title": title, "duration": segs["duration"]}
             cover = await asyncio.to_thread(
-                ext.download_thumb, hls["poster"], os.path.join(work_dir, "thumb.jpg"),
+                ext.download_thumb, hls["poster"], os.path.join(TMP_DIR, f"{uuid.uuid4().hex[:10]}_thumb.jpg"),
             )
             if cover:
                 result["thumb"] = cover
                 result["artist"] = title
             return result
-
         if not await asyncio.to_thread(ext.has_video_stream, tmp_mp4):
             raise RuntimeError(
                 "This video post is broken or unsupported (the video stream uses a codec "

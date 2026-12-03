@@ -1,4 +1,3 @@
-
 import os
 import shutil
 import signal
@@ -71,30 +70,34 @@ def shutdown(signum=None, frame=None):
     sys.exit(0)
 
 
-signal.signal(signal.SIGINT, shutdown)
-signal.signal(signal.SIGTERM, shutdown)
+def main():
+    global bot_api_proc, bot_proc
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
 
-
-if USE_LOCAL_BOT_API:
-    if _port_in_use(BOT_API_PORT):
-        print(f"[+] Telegram Bot API already running on port {BOT_API_PORT}, reusing existing instance")
+    if USE_LOCAL_BOT_API:
+        if _port_in_use(BOT_API_PORT):
+            print(f"[+] Telegram Bot API already running on port {BOT_API_PORT}, reusing existing instance")
+        else:
+            print("[+] Starting Telegram Bot API...")
+            bot_api_proc = subprocess.Popen(BOT_API_CMD)
+            time.sleep(2)
     else:
-        print("[+] Starting Telegram Bot API...")
-        bot_api_proc = subprocess.Popen(BOT_API_CMD)
-        time.sleep(2)
-else:
-    if not BOT_API_BIN:
-        print("[!] telegram-bot-api binary not found, using official Telegram Bot API")
-    elif not API_ID or not API_HASH:
-        print("[!] API_ID/API_HASH not set, using official Telegram Bot API")
+        if not BOT_API_BIN:
+            print("[!] telegram-bot-api binary not found, using official Telegram Bot API")
+        elif not API_ID or not API_HASH:
+            print("[!] API_ID/API_HASH not set, using official Telegram Bot API")
+
+    print("[+] Starting bot.py...")
+    bot_proc = subprocess.Popen(BOT_CMD)
+
+    try:
+        bot_exit = bot_proc.wait()
+        if bot_exit not in (0, None):
+            print(f"[!] bot.py exited with code {bot_exit}")
+    finally:
+        _terminate_proc(bot_api_proc, "telegram-bot-api")
 
 
-print("[+] Starting bot.py...")
-bot_proc = subprocess.Popen(BOT_CMD)
-
-try:
-    bot_exit = bot_proc.wait()
-    if bot_exit not in (0, None):
-        print(f"[!] bot.py exited with code {bot_exit}")
-finally:
-    _terminate_proc(bot_api_proc, "telegram-bot-api")
+if __name__ == "__main__":
+    main()

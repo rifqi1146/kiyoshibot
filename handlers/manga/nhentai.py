@@ -3,11 +3,13 @@ import logging
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+from utils.menu_lock import message_id_from_send, register_message_owner
+
 from .constants import NH_API_URL, NH_HEADERS
-from .http import _escape, fetch_image_bytes, fetch_json, safe_render_page
+from .http import _escape, fetch_image_bytes, fetch_json, safe_render_page, send_detail_view
 from .pdf import send_pdf_task
 from .rich import build_nh_detail_rich, edit_manga_rich
-from .state import _move_message_lock, _set_message_lock, _udata_get, _udata_has, _udata_set, get_reply_target, set_reply_target
+from .state import _udata_get, _udata_has, _udata_set, get_reply_target, set_reply_target
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +52,6 @@ async def handle_nhentai_callback(query, context, data: str):
         if not rich_html:
             return await query.answer("❌ Server error.")
         if getattr(query.message, "photo", None):
-            from .http import send_detail_view
             chat_id = query.message.chat_id
             thread_id = getattr(query.message, "message_thread_id", None)
             reply_to = get_reply_target(chat_id, query.message.message_id)
@@ -63,12 +64,12 @@ async def handle_nhentai_callback(query, context, data: str):
                 owner_id=query.from_user.id, reply_to_message_id=reply_to,
             )
             if sent:
-                msg_id = sent.get("message_id") if isinstance(sent, dict) else getattr(sent, "message_id", None)
+                msg_id = message_id_from_send(sent)
                 if msg_id and reply_to:
                     set_reply_target(chat_id, msg_id, reply_to)
             return
         await edit_manga_rich(context.bot, query.message.chat_id, query.message.message_id, rich_html, plain_html, markup)
-        _set_message_lock(query.message.chat_id, query.message.message_id, query.from_user.id)
+        register_message_owner(query.message.chat_id, query.message.message_id, query.from_user.id)
 
     elif data.startswith("nhread_") or data.startswith("nhnav_"):
         await query.answer("Downloading page... ⏳")

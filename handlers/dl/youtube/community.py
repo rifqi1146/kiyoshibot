@@ -1,16 +1,14 @@
+import html
+import json
+import logging
 import os
 import re
-import json
 import uuid
-import html
-import logging
-import asyncio
-import aiohttp
-from urllib.parse import urlparse, parse_qs
-from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename
-from utils.http import get_http_session
+from urllib.parse import parse_qs, urlparse
 
+import aiohttp
+from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
+from utils.http import get_http_session
 log = logging.getLogger(__name__)
 
 _POST_PATH_RE = re.compile(r"/post/([A-Za-z0-9_-]+)", re.I)
@@ -99,13 +97,18 @@ async def _download_file(session: aiohttp.ClientSession, url: str, dest_path: st
                 async for chunk in r.content.iter_chunked(256 * 1024):
                     size += len(chunk)
                     if size > MAX_TG_SIZE:
-                        return False
+                        raise RuntimeError("Image exceeds 2GB limit.")
                     f.write(chunk)
-            return size > 0
+            if size > 0:
+                return True
     except Exception as e:
         log.warning("Error downloading image | url=%s err=%r", url, e)
-        return False
-
+    try:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+    except OSError:
+        pass
+    return False
 
 async def download_youtube_post(
     raw_url: str = "",
@@ -195,15 +198,22 @@ async def download_youtube_post(
         raise RuntimeError("This community post only contains text (no media to download).")
 
     saved_paths: list[str] = []
-    for idx, i_url in enumerate(image_urls):
-        dest = f"{TMP_DIR}/{job_id}_{idx}.jpg"
-        ok = await _download_file(session, i_url, dest)
-        if ok and os.path.exists(dest) and os.path.getsize(dest) > 0:
-            saved_paths.append(dest)
-
-    if not saved_paths:
-        raise RuntimeError("Failed to download image from YouTube community post")
-
+    try:
+        for idx, i_url in enumerate(image_urls):
+            dest = f"{TMP_DIR}/{job_id}_{idx}.jpg"
+            ok = await _download_file(session, i_url, dest)
+            if ok and os.path.exists(dest) and os.path.getsize(dest) > 0:
+                saved_paths.append(dest)
+        if not saved_paths:
+            raise RuntimeError("Failed to download image from YouTube community post")
+    except Exception:
+        for p in saved_paths:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+        raise
     if len(saved_paths) == 1:
         log.info("YouTube community post downloaded 1 image | file=%s", saved_paths[0])
         return {

@@ -1,25 +1,17 @@
+import asyncio
+import logging
 import os
 import re
-import html as html_mod
-import logging
-import asyncio
 import time
-from urllib.parse import urlsplit
 
-from curl_cffi import requests as curl_requests
 from bs4 import BeautifulSoup
-
+from curl_cffi import requests as curl_requests
+from handlers.dl.aria2 import download_aria2
 from handlers.dl.constants import MAX_TG_SIZE
 from handlers.dl.progress import TransferStats, render_progress_text
-from handlers.dl.utils import (
-    sanitize_filename,
-    progress_bar,
-    format_size,
-    format_speed,
-    format_eta,
-    FileSizeLimitExceeded,
-)
-from .constants import UA, HTTP_TIMEOUT, PROGRESS_MIN_INTERVAL
+from handlers.dl.utils import FileSizeLimitExceeded, extract_mp3_ffmpeg_sync, sanitize_filename
+
+from .constants import HTTP_TIMEOUT, PROGRESS_MIN_INTERVAL, UA
 
 log = logging.getLogger(__name__)
 
@@ -29,9 +21,9 @@ def _meta(soup: BeautifulSoup, prop: str) -> str:
     return (tag.get("content") or "").strip() if tag else ""
 
 
-async def _safe_edit_status(bot, chat_id, status_msg_id, text: str) -> float:
+async def _safe_edit_status(bot, chat_id, status_msg_id, text: str) -> None:
     if not status_msg_id or not bot:
-        return 0.0
+        return
     try:
         await bot.edit_message_text(
             chat_id=chat_id,
@@ -40,34 +32,8 @@ async def _safe_edit_status(bot, chat_id, status_msg_id, text: str) -> float:
             parse_mode="HTML",
             disable_web_page_preview=True,
         )
-        return 0.0
     except Exception as e:
-        wait = _flood_wait(e)
-        if wait:
-            log.warning("PunishWorld progress flood control | wait=%.0fs", wait)
-        return wait
-
-
-def _flood_wait(error) -> float:
-    text = str(error or "")
-    m = re.search(r"[Rr]etr[yY] in (\d+)", text)
-    if m:
-        return float(m.group(1))
-    m = re.search(r"(\d+(?:\.\d+)?)\s*seconds", text)
-    if m:
-        return float(m.group(1))
-    return 0.0
-
-
-def _progress_text(title: str, downloaded: int, total: int, speed_bps: float, eta) -> str:
-    return render_progress_text(
-        sanitize_filename(title, 60),
-        downloaded=downloaded,
-        total=total,
-        speed_bps=speed_bps,
-        eta_seconds=eta,
-    )
-
+        log.debug("PunishWorld status edit failed | err=%r", e)
 
 def _content_length(resp) -> int:
     try:
@@ -137,9 +103,8 @@ async def download_to_file(
     interval = PROGRESS_MIN_INTERVAL
 
     try:
-        from curl_cffi import requests as _probe_req
         _probe = await asyncio.to_thread(
-            _probe_req.head, url,
+            curl_requests.head, url,
             headers=headers, impersonate="chrome", timeout=HTTP_TIMEOUT,
         )
         _probe_total = int(_probe.headers.get("Content-Length") or 0)
@@ -153,7 +118,6 @@ async def download_to_file(
         _probe_total = 0
 
     try:
-        from handlers.dl.aria2 import download_aria2
         ok = await download_aria2(
             url, out_path,
             headers=headers, total_size=_probe_total,
@@ -174,7 +138,9 @@ async def download_to_file(
             timeout=HTTP_TIMEOUT, stream=True,
         )
         if resp.status_code not in (200, 206):
-            raise RuntimeError(f"Failed to download PunishWorld ({resp.status_code})")
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"Failed to download PunishWorld ({code})")
         return resp
 
     resp = await asyncio.to_thread(_get)
@@ -188,20 +154,20 @@ async def download_to_file(
     status = {"downloaded": 0}
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 256):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                status["downloaded"] += len(chunk)
-                if status["downloaded"] > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
         try:
-            resp.close()
-        except Exception:
-            pass
-
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    status["downloaded"] += len(chunk)
+                    if status["downloaded"] > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
     stats = TransferStats(total=total)
     text = render_progress_text(
         sanitize_filename(title, 60),
@@ -213,8 +179,6 @@ async def download_to_file(
     await _safe_edit_status(bot, chat_id, status_msg_id, text)
 
     write_task = asyncio.ensure_future(asyncio.to_thread(_write))
-    flood_until = 0.0
-    last_edit = -10.0
     try:
         while True:
             await asyncio.sleep(0.7)
@@ -230,10 +194,7 @@ async def download_to_file(
                     sanitize_filename(title, 60),
                     extra="",
                 )
-                flood_wait = await _safe_edit_status(bot, chat_id, status_msg_id, text)
-                last_edit = now
-                if flood_wait:
-                    flood_until = now + flood_wait
+                await _safe_edit_status(bot, chat_id, status_msg_id, text)
         exc = write_task.exception()
         if exc:
             raise exc
@@ -276,12 +237,4 @@ def download_thumb(url: str, out_path: str) -> str | None:
 
 
 def extract_audio(src_path: str, out_path: str) -> str:
-    import subprocess
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-i", src_path, "-vn", "-acodec", "libmp3lame", "-q:a", "2", out_path,
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=600)
-    if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
-        raise RuntimeError(f"ffmpeg failed: {(res.stderr or '').strip()[-400:]}")
-    return out_path
+    return extract_mp3_ffmpeg_sync(src_path, out_path, timeout=600, error_msg="ffmpeg failed")

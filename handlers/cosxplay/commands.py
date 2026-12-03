@@ -11,7 +11,7 @@ from handlers.dl.router import _premium_link_allowed, _premium_link_block_text
 from handlers.join import require_join_or_block
 from utils.menu_lock import message_id_from_send, register_message_owner
 
-from .constants import EXAMPLE, GATE_URL, LABEL, MAX_RESULTS, PREFIX
+from .constants import GATE_URL, LABEL, MAX_RESULTS, PREFIX
 from .render import build_menu_content, build_results_content, menu_markup
 from .rich import edit_rich, send_rich
 from .scraper import search

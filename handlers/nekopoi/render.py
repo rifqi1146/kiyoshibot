@@ -374,7 +374,7 @@ def build_format_choice_content(
         f"<h1>🌸 {t_esc}</h1>"
         f"{sub}"
         "<hr/>"
-        f"<p><b>Format:</b> MP4 video (direct download)</p>"
+        "<p><b>Format:</b> MP4 video (direct download)</p>"
         "<hr/>"
         "<aside>💡 Tap Download below to begin.</aside>"
     )

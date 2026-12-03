@@ -17,16 +17,7 @@ CAPTCHA_SHORTENER_HOSTS = (
     "clicksfly.com",
 )
 
-SHORTENER_HOSTS = (
-    "bit.ly",
-    "inshorturl.in",
-    "lifehei.my.id",
-    "www.lifehei.my.id",
-) + CAPTCHA_SHORTENER_HOSTS
-
 VIDHIDE_TIMEOUT = float(os.getenv("ANICHIN_VIDHIDE_TIMEOUT", "15"))
-
-MIRRORED_HOSTS = ("mirrored.to", "www.mirrored.to")
 
 VIDHIDE_HOSTS = (
     "vidhide", "vidhidepre", "vidhidepro", "vidhidevip", "streamwish", "strwish",

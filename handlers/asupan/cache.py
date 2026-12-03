@@ -144,6 +144,7 @@ async def warm_asupan_cache(bot=None):
     finally:
         state.ASUPAN_FETCHING = False
 
+
 async def warm_startup_asupan(bot):
     await tiktoksource.warmup()
     await warm_default_pool()

@@ -1,6 +1,7 @@
-import time
 import asyncio
 import logging
+import os
+import time
 
 from database.db import db_session
 
@@ -8,7 +9,7 @@ log = logging.getLogger(__name__)
 
 CACA_DB_PATH = "data/caca.sqlite3"
 _MODE_CACHE: dict[int, str] = {}
-_MODE_CACHE_MAX = int(__import__("os").getenv("CACA_MODE_CACHE_MAX", "5000"))
+_MODE_CACHE_MAX = int(os.getenv("CACA_MODE_CACHE_MAX", "5000"))
 
 
 def _mode_cache_set(user_id: int, mode: str):
@@ -17,6 +18,7 @@ def _mode_cache_set(user_id: int, mode: str):
         overflow = len(_MODE_CACHE) - _MODE_CACHE_MAX
         for k in list(_MODE_CACHE.keys())[: max(1, overflow + _MODE_CACHE_MAX // 10)]:
             _MODE_CACHE.pop(k, None)
+
 
 def _caca_db_init():
     with db_session(CACA_DB_PATH) as con:
@@ -47,6 +49,7 @@ def _caca_db_init():
         )
         con.commit()
 
+
 def _caca_db_load_modes() -> dict[int, str]:
     with db_session(CACA_DB_PATH) as con:
         rows = con.execute("SELECT user_id, mode FROM caca_mode").fetchall()
@@ -58,11 +61,13 @@ def _caca_db_load_modes() -> dict[int, str]:
             log.warning("Invalid Caca mode row skipped | user_id=%r mode=%r err=%r", uid, mode, e)
     return out
 
+
 def _rollback(con, label: str):
     try:
         con.execute("ROLLBACK")
     except Exception as e:
         log.warning("%s rollback failed | err=%r", label, e)
+
 
 def _caca_db_save_modes(modes: dict[int, str]):
     with db_session(CACA_DB_PATH) as con:
@@ -90,6 +95,7 @@ def _caca_db_save_modes(modes: dict[int, str]):
             _rollback(con, "Caca save modes")
             raise
 
+
 def _caca_db_get_mode(user_id: int) -> str | None:
     with db_session(CACA_DB_PATH) as con:
         row = con.execute(
@@ -116,10 +122,12 @@ def _caca_db_upsert_mode(user_id: int, mode: str):
         )
         con.commit()
 
+
 def _caca_db_remove_mode(user_id: int):
     with db_session(CACA_DB_PATH) as con:
         con.execute("DELETE FROM caca_mode WHERE user_id = ?", (int(user_id),))
         con.commit()
+
 
 def _caca_db_load_groups() -> set[int]:
     with db_session(CACA_DB_PATH) as con:
@@ -132,6 +140,7 @@ def _caca_db_load_groups() -> set[int]:
         except (TypeError, ValueError) as e:
             log.warning("Invalid Caca group row skipped | row=%r err=%r", row, e)
     return groups
+
 
 def _caca_db_save_groups(groups: set[int]):
     with db_session(CACA_DB_PATH) as con:
@@ -153,6 +162,7 @@ def _caca_db_save_groups(groups: set[int]):
             _rollback(con, "Caca save groups")
             raise
 
+
 def _caca_db_add_group(chat_id: int):
     with db_session(CACA_DB_PATH) as con:
         now = time.time()
@@ -162,14 +172,17 @@ def _caca_db_add_group(chat_id: int):
         )
         con.commit()
 
+
 def _caca_db_remove_group(chat_id: int):
     with db_session(CACA_DB_PATH) as con:
         con.execute("DELETE FROM caca_groups WHERE chat_id = ?", (int(chat_id),))
         con.commit()
 
+
 async def init():
     await asyncio.to_thread(_caca_db_init)
     await reload_modes()
+
 
 async def reload_modes():
     global _MODE_CACHE
@@ -179,6 +192,7 @@ async def reload_modes():
     except Exception as e:
         _MODE_CACHE = {}
         log.warning("Failed to load Caca modes | err=%r", e)
+
 
 def get_mode(user_id: int) -> str:
     uid = int(user_id)
@@ -195,16 +209,19 @@ def get_mode(user_id: int) -> str:
     _mode_cache_set(uid, mode)
     return mode
 
+
 async def set_mode(user_id: int, mode: str):
     user_id = int(user_id)
     mode = str(mode)
     _mode_cache_set(user_id, mode)
     await asyncio.to_thread(_caca_db_upsert_mode, user_id, mode)
 
+
 async def remove_mode(user_id: int):
     user_id = int(user_id)
     _MODE_CACHE.pop(user_id, None)
     await asyncio.to_thread(_caca_db_remove_mode, user_id)
+
 
 async def load_groups() -> set[int]:
     try:
@@ -214,11 +231,14 @@ async def load_groups() -> set[int]:
         log.warning("Failed to load Caca groups | err=%r", e)
         return set()
 
+
 async def save_groups(groups: set[int]):
     await asyncio.to_thread(_caca_db_save_groups, groups)
 
+
 async def add_group(chat_id: int):
     await asyncio.to_thread(_caca_db_add_group, chat_id)
+
 
 async def remove_group(chat_id: int):
     await asyncio.to_thread(_caca_db_remove_group, chat_id)

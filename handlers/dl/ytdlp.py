@@ -13,13 +13,10 @@ from .youtube.community import is_youtube_shorts_url
 from .constants import COOKIES_PATH, TMP_DIR, MAX_TG_SIZE
 from .utils import check_media_size_limit
 from .progress import (
-    render_progress_text,
+    PROGRESS_EDIT_INTERVAL,
+    TransferStats,
     edit_status,
     parse_size_str,
-    parse_speed_str,
-    parse_eta_str,
-    TransferStats,
-    PROGRESS_EDIT_INTERVAL,
 )
 from .stages import stage
 
@@ -64,17 +61,6 @@ def _clean_percent(value: str) -> float:
         return max(0.0, min(100.0, float(text)))
     except (TypeError, ValueError):
         return 0.0
-
-def _format_download_status(pct: float, downloaded: str = "", total: str = "", speed: str = "", eta: str = "") -> str:
-    downloaded_bytes = parse_size_str(downloaded)
-    total_bytes = parse_size_str(total)
-    return render_progress_text(
-        "Downloading...",
-        downloaded=downloaded_bytes,
-        total=total_bytes,
-        speed_bps=parse_speed_str(speed),
-        eta_seconds=parse_eta_str(eta),
-    )
 
 def _extract_title_from_path(path: str, prefix: str) -> str:
     base = os.path.splitext(os.path.basename(path))[0]
@@ -276,7 +262,8 @@ async def gallerydl_fallback(url: str, job_id: str, bot, chat_id, status_msg_id,
         cmd.extend([
             "--dest", job_dir,
             "--ugoira", "mp4",
-            url
+            "--",
+            url,
         ])
         log.info("Running gallery-dl fallback | url=%s job_id=%s", url, job_id)
         log.debug("gallery-dl command: %s", " ".join(cmd))
@@ -339,7 +326,7 @@ def _probe_total_size_sync(url: str, fmt: str) -> int:
     js_rt = resolve_js_runtime()
     if js_rt:
         cmd += ["--js-runtimes", js_rt]
-    cmd += ["--no-playlist", "-J", "-f", fmt, url]
+    cmd += ["--no-playlist", "-J", "-f", fmt, "--", url]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=YTDLP_PROBE_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -493,7 +480,6 @@ async def ytdlp_download(url, fmt_key, bot, chat_id, status_msg_id, format_id: s
     is_yt = is_youtube_url(url)
 
     async def run(cmd):
-        nonlocal update_interval
         log.info("Running yt-dlp | url=%s job_id=%s fmt_key=%s", url, job_id, fmt_key)
         log.debug("yt-dlp command | %s", " ".join(cmd))
         proc = await asyncio.to_thread(
@@ -591,6 +577,7 @@ async def ytdlp_download(url, fmt_key, bot, chat_id, status_msg_id, format_id: s
             "--newline",
             "--progress-template", "%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._total_bytes_estimate_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
             "-o", out_tpl,
+            "--",
             url,
         ]
         code, stdout_text, stderr_text = await run(cmd)
@@ -639,6 +626,7 @@ async def ytdlp_download(url, fmt_key, bot, chat_id, status_msg_id, format_id: s
             "--newline",
             "--progress-template", "%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._total_bytes_estimate_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
             "-o", out_tpl,
+            "--",
             url,
         ]
         code, stdout_text, stderr_text = await run(cmd)
@@ -653,10 +641,6 @@ async def ytdlp_download(url, fmt_key, bot, chat_id, status_msg_id, format_id: s
                 fallback = await gallerydl_fallback(url=url, job_id=job_id, bot=bot, chat_id=chat_id, status_msg_id=status_msg_id)
                 if fallback:
                     return fallback
-            if is_ig:
-                picked = _pick_latest_media_file(start_ts, job_id)
-                if picked:
-                    return {"path": picked, "title": _extract_title_from_path(picked, job_id)}
             raise RuntimeError(yt_error)
 
     files = _list_job_outputs(job_id)

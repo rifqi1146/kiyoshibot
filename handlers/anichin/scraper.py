@@ -3,10 +3,11 @@ import logging
 import math
 import re
 import time
-from urllib.parse import quote_plus, urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
+from utils import scrapling_browser as _sb
 
 from .constants import (
     BASE_URL,
@@ -33,11 +34,18 @@ def _http():
 def http_get(url: str) -> str:
     try:
         r = _http().get(url, headers={"User-Agent": UA, "Referer": f"{BASE_URL}/"}, timeout=HTTP_TIMEOUT)
-        return r.text if r.status_code == 200 else ""
+        if r.status_code == 200:
+            return r.text
+        body = r.text or ""
+        low = body.lower()
+        if r.status_code in (403, 503) and ("just a moment" in low or "challenges.cloudflare.com" in low):
+            html_sb = _sb.fetch_html(url, referer=f"{BASE_URL}/", solve_cloudflare=True, timeout_ms=45000)
+            if html_sb and "just a moment" not in html_sb.lower():
+                return html_sb
+        return ""
     except Exception as e:
         log.warning("Anichin HTTP request failed | url=%s err=%r", url, e)
         return ""
-
 
 def _clean(text: str) -> str:
     return " ".join((text or "").split())
@@ -184,7 +192,6 @@ def fetch_az() -> list[str]:
 
 
 def fetch_az_letter(letter: str, max_items: int = MAX_RESULTS) -> list[dict]:
-    from urllib.parse import quote
     first = f"{BASE_URL}/az-lists/?show={quote(letter, safe='')}"
     return _collect(first, f"{BASE_URL}/az-lists/page/{{page}}/", max_items)
 

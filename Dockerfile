@@ -4,7 +4,7 @@ ENV TZ=Asia/Jakarta
 ENV PATH="/root/.deno/bin:$PATH"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg curl unzip git wget gnupg2 tar build-essential nodejs \
+    ffmpeg curl unzip git wget gnupg2 tar build-essential \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y nodejs \
     && curl -fsSL https://deno.land/install.sh | sh \

@@ -6,21 +6,20 @@ import asyncio
 import random
 import html
 import logging
-import inspect
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 from handlers.join import require_join_or_block
 from utils.text import split_message, sanitize_ai_output, sanitize_markdown, strip_tags_plain
 from utils import web_tools
 from .caca_prompt import PERSONAS
-from utils.http import get_http_session
 from utils.timectx import time_context
 from database import caca_db
 from database import caca_billing_db
 from utils.config import OWNER_ID
 from utils import caca_memory
+from utils.menu_lock import register_message_owner
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +176,6 @@ async def _extract_media_as_data_url(bot, msg, source: str, label_key: str):
 
     file_obj = None
     mime = None
-    filename = ""
 
     try:
         if getattr(source, "photo", None):
@@ -193,7 +191,6 @@ async def _extract_media_as_data_url(bot, msg, source: str, label_key: str):
                 return None, "", "format_tidak_didukung"
             mime = _CACA_IMAGE_MIMES[m]
             file_obj = doc
-            filename = doc.file_name or ""
         elif getattr(source, "sticker", None):
             st = source.sticker
             if getattr(st, "is_animated", False) or getattr(st, "is_video", False):
@@ -475,33 +472,6 @@ def set_provider(name: str) -> bool:
     return (name or "").strip().lower() == "shiteru"
 
 
-async def _shared_http_session():
-    session = get_http_session()
-    if inspect.isawaitable(session):
-        session = await session
-    return session
-
-
-def _usage_from(data: dict) -> dict:
-    usage = (data or {}).get("usage") or {}
-    if not isinstance(usage, dict):
-        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    try:
-        prompt = int(usage.get("prompt_tokens") or 0)
-    except (TypeError, ValueError):
-        prompt = 0
-    try:
-        completion = int(usage.get("completion_tokens") or 0)
-    except (TypeError, ValueError):
-        completion = 0
-    try:
-        total = int(usage.get("total_tokens") or 0)
-    except (TypeError, ValueError):
-        total = 0
-    if total <= 0:
-        total = prompt + completion
-    return {"prompt_tokens": max(0, prompt), "completion_tokens": max(0, completion), "total_tokens": max(0, total)}
-
 
 def _estimate_tokens(messages: list[dict]) -> int:
     chars = 0
@@ -596,10 +566,6 @@ async def _chat_completion(messages: list[dict], model: str | None = None, sourc
         return content, usage
 
     return last_content, usage
-
-async def _caca_chat(messages: list[dict]) -> str:
-    content, _ = await _chat_completion(messages)
-    return content
 
 
 async def _caca_chat_stream(messages: list[dict], usage_out: dict | None = None, model: str | None = None, sources_out: list | None = None):
@@ -844,7 +810,6 @@ def _billing_access_allowed(user_id: int) -> bool:
 
 
 async def _reply_no_credit(context, msg):
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     total_expired = 0
     try:
         bal = await asyncio.to_thread(caca_billing_db.get_user_balance, msg.from_user.id)
@@ -867,8 +832,10 @@ async def _reply_no_credit(context, msg):
         [InlineKeyboardButton("Beli Credit Caca", callback_data="cacabill:new")],
         [InlineKeyboardButton("Cek Saldo", callback_data="cacabill:bal")],
     ])
-    return await _reply_thread(context.bot, msg, "\n".join(lines), parse_mode="HTML", reply_markup=kb)
-
+    sent = await _reply_thread(context.bot, msg, "\n".join(lines), parse_mode="HTML", reply_markup=kb)
+    if sent and msg.from_user:
+        register_message_owner(msg.chat_id, sent.message_id, msg.from_user.id)
+    return sent
 
 async def _settle_billing(user_id: int, chat_id: int, reservation_id: str | None, billing: dict, messages: list[dict], billed: bool, model: str | None = None):
     usage = (billing or {}).get("usage") or {}
@@ -902,6 +869,114 @@ async def _settle_billing(user_id: int, chat_id: int, reservation_id: str | None
                 logger.warning("Reservation release after settle failure failed | err=%r", re)
 
 
+async def _extract_caca_input(context, msg, user_id: int, text: str, caption: str, text_cmd, caption_cmd, em: str):
+    prompt = ""
+    fresh_session = False
+    media_label = ""
+    image_urls: list[str] = []
+
+    if text_cmd or caption_cmd:
+        fresh_session = True
+        prompt = (caption_cmd.group(1) or "").strip() if caption_cmd else " ".join(context.args).strip()
+        src, label_key = _pick_media_source(msg)
+        if src is not None:
+            url, media_label, reason = await _extract_media_as_data_url(context.bot, msg, src, label_key)
+            if url:
+                image_urls.append(url)
+            elif reason and reason not in ("tidak_ada_media", "bukan_gambar"):
+                await _reply_thread(context.bot, msg, _media_error_reply(reason))
+                return None
+        if not prompt and not image_urls:
+            await _reply_thread(
+                context.bot,
+                msg,
+                f"{em} Pake gini:\n/caca <teks>\natau reply pesan gue buat ngobrol.",
+            )
+            return None
+        return prompt, fresh_session, media_label, image_urls
+
+    if msg.reply_to_message:
+        history = await caca_memory.get_history(user_id)
+        if not history:
+            await _reply_thread(context.bot, msg, "😒 I don't remember talking to you.\nUse /caca first.")
+            return None
+        anchor_mid, anchor_chat = await caca_memory.get_last_anchor(user_id)
+        if anchor_mid and int(anchor_mid) != int(msg.reply_to_message.message_id):
+            await _reply_thread(context.bot, msg, "😒 I don't remember talking to you.\nUse /caca first.")
+            return None
+        if anchor_chat is not None and int(anchor_chat) != int(msg.chat_id):
+            await _reply_thread(context.bot, msg, "😒 I don't remember talking to you.\nUse /caca first.")
+            return None
+        prompt = text or caption
+        src, label_key = _pick_media_source(msg)
+        if src is not None:
+            url, media_label, reason = await _extract_media_as_data_url(context.bot, msg, src, label_key)
+            if url:
+                image_urls.append(url)
+            elif reason and reason not in ("tidak_ada_media", "bukan_gambar"):
+                await _reply_thread(context.bot, msg, _media_error_reply(reason))
+                return None
+
+    if not prompt and not image_urls:
+        return None
+    return prompt, fresh_session, media_label, image_urls
+
+
+async def _send_caca_group_reply(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    msg,
+    user_id: int,
+    history: list,
+    prompt: str,
+    memory_prompt: str,
+    messages: list[dict],
+    billing: dict,
+    model: str,
+    mode: str,
+    mod_active: bool,
+    stop: asyncio.Event,
+):
+    sources: list = []
+    if mod_active:
+        from handlers.moderation.ai_tools import run_moderation_loop
+        raw = await run_moderation_loop(
+            update=update,
+            context=context,
+            endpoint=CACA_ENDPOINT,
+            headers={
+                "Authorization": f"Bearer {_caca_api_key()}",
+                "Content-Type": "application/json",
+            },
+            model=model,
+            messages=messages,
+            temperature=0.9,
+            max_tokens=CACA_MAX_TOKENS,
+            timeout_sec=CACA_TIMEOUT,
+            prompt=prompt,
+            usage_collector=billing["usage"],
+        )
+        billing["usage"].setdefault("prompt_tokens", 0)
+        billing["usage"].setdefault("completion_tokens", 0)
+    else:
+        raw, usage = await _chat_completion(messages, model=model, sources_out=sources)
+        billing["usage"].update(usage)
+    clean_md = _clean_caca_output(raw) or "Model did not provide an answer."
+    if _is_model_refusal(raw):
+        clean_md = _refusal_fallback_reply(mode)
+        sources = []
+    chunks = split_message(clean_md, 4000)
+    stop.set()
+    last_id = await _send_chunks(context.bot, msg, chunks, sources=sources)
+    history.extend([
+        {"role": "user", "content": memory_prompt},
+        {"role": "assistant", "content": clean_md},
+    ])
+    await caca_memory.set_history(user_id, history, last_id, msg.chat_id)
+    if last_id:
+        await caca_memory.set_last_message_id(user_id, last_id, msg.chat_id)
+
+
 async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _cleanup_memory()
     msg = update.message
@@ -916,13 +991,9 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (msg.text or "").replace("\xa0", " ").strip()
     text_cmd = _CACA_CMD_RE.match(text)
     caption_cmd = _CACA_CMD_RE.match(caption)
-    _is_caca_call = bool(
-        text_cmd
-        or caption_cmd
-        or getattr(msg, "reply_to_message", None)
-    )
+    is_caca_call = bool(text_cmd or caption_cmd or getattr(msg, "reply_to_message", None))
 
-    if _is_caca_call:
+    if is_caca_call:
         if not await require_join_or_block(update, context, silent=bool(
             chat and chat.type in ("group", "supergroup")
         )):
@@ -933,66 +1004,18 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if chat.id not in groups:
             return await _reply_thread(context.bot, msg, "<b>Caca tidak tersedia di grup ini</b>", parse_mode="HTML")
 
-    prompt = ""
-    fresh_session = False
     stop = None
     typing = None
     reservation_id = None
     billed = False
-    media_label = ""
-    image_urls: list[str] = []
 
     try:
-        if text_cmd or caption_cmd:
-            fresh_session = True
-            if caption_cmd:
-                prompt = (caption_cmd.group(1) or "").strip()
-            else:
-                prompt = " ".join(context.args).strip()
-
-            src, label_key = _pick_media_source(msg)
-            if src is not None:
-                url, media_label, reason = await _extract_media_as_data_url(
-                    context.bot, msg, src, label_key
-                )
-                if url:
-                    image_urls.append(url)
-                elif reason and reason not in ("tidak_ada_media", "bukan_gambar"):
-                    return await _reply_thread(context.bot, msg, _media_error_reply(reason))
-
-            if not prompt and not image_urls:
-                return await _reply_thread(
-                    context.bot,
-                    msg,
-                    f"{em} Pake gini:\n/caca <teks>\natau reply pesan gue buat ngobrol.",
-                )
-
-        elif msg.reply_to_message:
-            history = await caca_memory.get_history(user_id)
-            if not history:
-                return await _reply_thread(context.bot, msg, "😒 I don't remember talking to you.\nUse /caca first.")
-            anchor_mid, anchor_chat = await caca_memory.get_last_anchor(user_id)
-            if anchor_mid and int(anchor_mid) != int(msg.reply_to_message.message_id):
-                return await _reply_thread(context.bot, msg, "😒 I don't remember talking to you.\nUse /caca first.")
-            if anchor_chat is not None and int(anchor_chat) != int(msg.chat_id):
-                return await _reply_thread(context.bot, msg, "😒 I don't remember talking to you.\nUse /caca first.")
-            prompt = text or caption
-
-            src, label_key = _pick_media_source(msg)
-            if src is not None:
-                url, media_label, reason = await _extract_media_as_data_url(
-                    context.bot, msg, src, label_key
-                )
-                if url:
-                    image_urls.append(url)
-                elif reason and reason not in ("tidak_ada_media", "bukan_gambar"):
-                    return await _reply_thread(context.bot, msg, _media_error_reply(reason))
-
-        if not prompt and not image_urls:
+        extracted = await _extract_caca_input(context, msg, user_id, text, caption, text_cmd, caption_cmd, em)
+        if extracted is None:
             return
+        prompt, fresh_session, media_label, image_urls = extracted
 
-        free_pass = _billing_access_allowed(user_id)
-        if not free_pass:
+        if not _billing_access_allowed(user_id):
             if not caca_billing_db.has_active_credit(user_id, min_credits=caca_billing_db.MIN_CREDITS_TO_CHAT):
                 return await _reply_no_credit(context, msg)
             reservation_id = await asyncio.to_thread(
@@ -1005,17 +1028,14 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             billed = True
 
         bot_info = await _bot_context(prompt)
-
         history = [] if fresh_session else await caca_memory.get_history(user_id)
         mode = caca_db.get_mode(user_id)
         model = _model_for_mode(mode)
         if image_urls:
             model = _vision_model_for(model)
         system_prompt = PERSONAS.get(mode, PERSONAS["default"])
-        user_prompt = prompt
-
         messages = _build_persona_messages(
-            system_prompt, history, user_prompt,
+            system_prompt, history, prompt,
             bot_info=bot_info,
             images=image_urls or None,
         )
@@ -1030,9 +1050,7 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 logger.warning("Caca moderation gate failed | err=%r", e)
                 mod_active = False
 
-
         memory_prompt = f"{media_label} {prompt}".strip() if media_label else prompt
-
         billing = {"usage": {}}
         is_dm = getattr(msg.chat, "type", None) == "private" or msg.chat_id > 0
         if is_dm:
@@ -1043,44 +1061,11 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stop = asyncio.Event()
         thread_id = _get_thread_id(msg)
         typing = asyncio.create_task(_typing_loop(context.bot, msg.chat_id, stop, message_thread_id=thread_id))
-        sources: list = []
-        if mod_active:
-            from handlers.moderation.ai_tools import run_moderation_loop
-            raw = await run_moderation_loop(
-                update=update,
-                context=context,
-                endpoint=CACA_ENDPOINT,
-                headers={
-                    "Authorization": f"Bearer {_caca_api_key()}",
-                    "Content-Type": "application/json",
-                },
-                model=model,
-                messages=messages,
-                temperature=0.9,
-                max_tokens=CACA_MAX_TOKENS,
-                timeout_sec=CACA_TIMEOUT,
-                prompt=prompt,
-                usage_collector=billing["usage"],
-            )
-            billing["usage"].setdefault("prompt_tokens", 0)
-            billing["usage"].setdefault("completion_tokens", 0)
-        else:
-            raw, usage = await _chat_completion(messages, model=model, sources_out=sources)
-            billing["usage"].update(usage)
-        clean_md = _clean_caca_output(raw) or "Model did not provide an answer."
-        if _is_model_refusal(raw):
-            clean_md = _refusal_fallback_reply(mode)
-            sources = []
-        chunks = split_message(clean_md, 4000)
+        await _send_caca_group_reply(
+            update, context, msg, user_id, history, prompt, memory_prompt,
+            messages, billing, model, mode, mod_active, stop,
+        )
         await _stop_typing_task(stop, typing)
-        last_id = await _send_chunks(context.bot, msg, chunks, sources=sources)
-        history.extend([
-            {"role": "user", "content": memory_prompt},
-            {"role": "assistant", "content": clean_md},
-        ])
-        await caca_memory.set_history(user_id, history, last_id, msg.chat_id)
-        if last_id:
-            await caca_memory.set_last_message_id(user_id, last_id, msg.chat_id)
         await _settle_billing(user_id, msg.chat_id, reservation_id, billing, messages, billed, model=model)
 
     except Exception as e:
@@ -1091,7 +1076,6 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 logger.warning("Release reservation failed | res=%s err=%r", reservation_id, re)
         await _stop_typing_task(stop, typing)
         await _reply_thread(context.bot, msg, f"{em} Error: {html.escape(str(e))}", parse_mode="HTML")
-
 
 def init_background():
     loop = asyncio.get_event_loop()

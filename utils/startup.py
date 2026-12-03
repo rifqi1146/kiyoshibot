@@ -16,26 +16,29 @@ from handlers import caca
 from handlers.dl.sweeper import start_downloads_sweeper
 from utils import scrapling_browser
 
-log=logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 
-def _log_background_result(task:asyncio.Task,name:str):
+
+def _log_background_result(task: asyncio.Task, name: str):
     try:
         task.result()
     except asyncio.CancelledError:
-        log.warning("%s cancelled",name)
+        log.warning("%s cancelled", name)
     except Exception as e:
-        log.exception("%s failed | err=%r",name,e)
+        log.exception("%s failed | err=%r", name, e)
 
-def _create_background_task(app,coro,name:str):
+
+def _create_background_task(app, coro, name: str):
     if getattr(app, "running", False):
-        task=app.create_task(coro)
+        task = app.create_task(coro)
     else:
         try:
-            task=asyncio.get_running_loop().create_task(coro)
+            task = asyncio.get_running_loop().create_task(coro)
         except RuntimeError:
-            task=asyncio.create_task(coro)
-    task.add_done_callback(lambda t:_log_background_result(t,name))
+            task = asyncio.create_task(coro)
+    task.add_done_callback(lambda t: _log_background_result(t, name))
     return task
+
 
 async def _startup_asupan(app):
     await asyncio.sleep(2)
@@ -44,6 +47,7 @@ async def _startup_asupan(app):
         return
     await send_asupan_once(app.bot)
     log.info("✓ Asupan startup sent")
+
 
 async def startup_tasks(app):
     try:
@@ -73,17 +77,17 @@ async def startup_tasks(app):
     except Exception:
         log.exception("Autodel groups load failed")
     try:
-        welcome.WELCOME_ENABLED_CHATS=welcome.load_welcome_chats()
-        log.info("✓ Welcome-enabled chats loaded: %s",len(welcome.WELCOME_ENABLED_CHATS))
+        welcome.WELCOME_ENABLED_CHATS = welcome.load_welcome_chats()
+        log.info("✓ Welcome-enabled chats loaded: %s", len(welcome.WELCOME_ENABLED_CHATS))
     except Exception:
         log.exception("Welcome chats load failed")
-        welcome.WELCOME_ENABLED_CHATS=set()
+        welcome.WELCOME_ENABLED_CHATS = set()
     try:
-        welcome.VERIFIED_USERS=welcome.load_verified()
-        log.info("✓ Verified users cache loaded for %s chats",len(welcome.VERIFIED_USERS))
+        welcome.VERIFIED_USERS = welcome.load_verified()
+        log.info("✓ Verified users cache loaded for %s chats", len(welcome.VERIFIED_USERS))
     except Exception:
         log.exception("Verified users load failed")
-        welcome.VERIFIED_USERS={}
+        welcome.VERIFIED_USERS = {}
     try:
         await welcome.restore_pending_verifications(app)
         log.info("✓ Pending welcome verifications restored")
@@ -116,12 +120,15 @@ async def startup_tasks(app):
         log.info("✓ Auto backup scheduler initialized")
     except Exception:
         log.exception("Auto backup init failed")
-    _create_background_task(app,_startup_asupan(app),"Startup asupan")
-    _create_background_task(app,start_downloads_sweeper(),"Downloads sweeper")
+    _create_background_task(app, _startup_asupan(app), "Startup asupan")
+    _create_background_task(app, start_downloads_sweeper(), "Downloads sweeper")
+
     async def _warmup():
         await asyncio.to_thread(scrapling_browser.warmup_browser)
         log.info("✓ Scrapling browser warmed up")
-    _create_background_task(app,_warmup(),"Scrapling warmup")
+
+    _create_background_task(app, _warmup(), "Scrapling warmup")
+
     async def _warmup_tiktokapi():
         from handlers.asupan import tiktoksource
         if not tiktoksource.configured():
@@ -129,12 +136,15 @@ async def startup_tasks(app):
             return
         ok = await tiktoksource.warmup()
         log.info("✓ tiktok search source %s", "ready" if ok else "NOT ready")
-    _create_background_task(app,_warmup_tiktokapi(),"tiktokapi warmup")
+
+    _create_background_task(app, _warmup_tiktokapi(), "tiktokapi warmup")
+
     async def _warmup_instagram():
         from handlers.dl.instagram import warmup_instagram_session
         ok = await warmup_instagram_session()
         log.info("✓ Instagram session %s", "ready" if ok else "NOT ready")
-    _create_background_task(app,_warmup_instagram(),"Instagram warmup")
+
+    _create_background_task(app, _warmup_instagram(), "Instagram warmup")
     try:
         from database import vps_db
         vps_db.init_db()

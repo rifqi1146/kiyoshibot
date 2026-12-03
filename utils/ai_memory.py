@@ -8,6 +8,7 @@ AI_MEMORY_EXPIRE = int(os.getenv("AI_MEMORY_EXPIRE", str(60 * 60 * 24)))
 AI_DB_PATH = os.getenv("AI_MEMORY_DB_PATH", "data/ai_memory.sqlite3")
 AI_MAX_TURNS = int(os.getenv("AI_MAX_TURNS", "10"))
 
+
 def _connect():
     con = sqlite3.connect(AI_DB_PATH, timeout=30.0)
     con.execute("PRAGMA journal_mode=WAL;")
@@ -41,6 +42,7 @@ def _db_init():
     finally:
         con.close()
 
+
 def _db_get(user_id: int):
     _db_init()
     con = _connect()
@@ -64,10 +66,12 @@ def _db_get(user_id: int):
     finally:
         con.close()
 
+
 def _trim_history(history: list) -> list:
     if AI_MAX_TURNS and AI_MAX_TURNS > 0:
         history = history[-AI_MAX_TURNS:]
     return history
+
 
 def _db_set(user_id: int, history: list, last_message_id: int | None, last_chat_id: int | None = None):
     _db_init()
@@ -90,11 +94,13 @@ def _db_set(user_id: int, history: list, last_message_id: int | None, last_chat_
     finally:
         con.close()
 
+
 def _db_set_last_message_id(user_id: int, last_message_id: int | None, last_chat_id: int | None = None):
     _db_init()
     current = _db_get(user_id)
     history = current[0] if current else []
     _db_set(user_id, history, last_message_id, last_chat_id)
+
 
 def _db_clear_last_message_id(user_id: int):
     _db_init()
@@ -108,6 +114,7 @@ def _db_clear_last_message_id(user_id: int):
     finally:
         con.close()
 
+
 def _db_clear(user_id: int):
     _db_init()
     con = _connect()
@@ -116,6 +123,7 @@ def _db_clear(user_id: int):
         con.commit()
     finally:
         con.close()
+
 
 def _db_cleanup(expire_seconds: int):
     _db_init()
@@ -126,6 +134,7 @@ def _db_cleanup(expire_seconds: int):
         con.commit()
     finally:
         con.close()
+
 
 def _db_has_last_message_id(message_id: int, chat_id: int | None = None) -> bool:
     _db_init()
@@ -145,8 +154,10 @@ def _db_has_last_message_id(message_id: int, chat_id: int | None = None) -> bool
     finally:
         con.close()
 
+
 async def init():
     await asyncio.to_thread(_db_init)
+
 
 async def get_history(user_id: int) -> list:
     res = await asyncio.to_thread(_db_get, user_id)
@@ -155,16 +166,20 @@ async def get_history(user_id: int) -> list:
     history = res[0]
     return history
 
+
 async def set_history(user_id: int, history: list, last_message_id: int | None = None, last_chat_id: int | None = None):
     await asyncio.to_thread(_db_set, user_id, history, last_message_id, last_chat_id)
+
 
 async def append_turn(user_id: int, user_text: str, ai_text: str, last_message_id: int | None = None, last_chat_id: int | None = None):
     history = await get_history(user_id)
     history.append({"user": user_text, "ai": ai_text})
     await set_history(user_id, history, last_message_id, last_chat_id)
 
+
 async def set_last_message_id(user_id: int, last_message_id: int | None, last_chat_id: int | None = None):
     await asyncio.to_thread(_db_set_last_message_id, user_id, last_message_id, last_chat_id)
+
 
 async def get_last_message_id(user_id: int) -> int | None:
     res = await asyncio.to_thread(_db_get, user_id)
@@ -173,20 +188,25 @@ async def get_last_message_id(user_id: int) -> int | None:
     last_message_id = res[2]
     return last_message_id
 
+
 async def get_last_anchor(user_id: int):
     res = await asyncio.to_thread(_db_get, user_id)
     if not res:
         return None, None
     return res[2], res[3]
 
+
 async def clear_last_message_id(user_id: int):
     await asyncio.to_thread(_db_clear_last_message_id, user_id)
+
 
 async def clear(user_id: int):
     await asyncio.to_thread(_db_clear, user_id)
 
+
 async def cleanup():
     await asyncio.to_thread(_db_cleanup, AI_MEMORY_EXPIRE)
+
 
 async def has_last_message_id(message_id: int, chat_id: int | None = None) -> bool:
     return await asyncio.to_thread(_db_has_last_message_id, message_id, chat_id)

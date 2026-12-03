@@ -8,7 +8,10 @@ import string
 import subprocess
 import time
 
-from .constants import DISK_DEVICE, DEFAULT_REGION, SG_DESCRIPTION, SG_NAME, get_os
+from database import vps_db
+
+from . import accounts as accounts_store
+from .constants import DISK_DEVICE, DEFAULT_REGION, OS_IMAGES, SG_DESCRIPTION, SG_NAME, TIERS, get_os
 
 log = logging.getLogger(__name__)
 
@@ -22,8 +25,6 @@ def _aws_env(region: str | None = None, account: str | None = None) -> dict:
     env.setdefault("AWS_DEFAULT_REGION", region or DEFAULT_REGION)
     for k in ("AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
         env.pop(k, None)
-    from . import accounts as accounts_store
-
     creds = accounts_store.account_creds(account)
     env.update(creds)
     return env
@@ -102,8 +103,6 @@ def list_regions() -> list[str]:
 
 
 def _region_sources(force: bool = False) -> dict:
-    from . import accounts as accounts_store
-
     now = time.time()
     if not force and _REGION_SOURCE_CACHE["regions"] and (now - _REGION_SOURCE_CACHE["ts"]) < REGION_SOURCE_TTL:
         return _REGION_SOURCE_CACHE
@@ -172,8 +171,6 @@ def invalidate_region_sources() -> None:
 
 
 def region_chain(region: str) -> list[str]:
-    from . import accounts as accounts_store
-
     owners = _region_sources().get("owners") or {}
     r = (region or "").strip().lower()
     if r in owners:
@@ -287,8 +284,6 @@ def resolve_ami(region: str, os_id: str, account: str | None = None) -> str:
     o = get_os(os_id)
     if not o:
         raise RuntimeError(f"Unknown OS image: {os_id}")
-    from database import vps_db
-
     cached = vps_db.get_region_cache(region)
     if cached and cached.get("amis", {}).get(os_id):
         ami = cached["amis"][os_id]
@@ -562,8 +557,6 @@ async def launch_vps(
     tag_name: str,
     account: str | None = None,
 ) -> tuple[dict, str]:
-    from database import vps_db
-
     password = generate_root_password(16)
     user_data = build_cloud_config(password)
 
@@ -746,8 +739,6 @@ def _scan_region_sync(region: str, account: str | None = None) -> dict:
 
 async def scan_account_instances(regions: list[str] | None = None) -> dict:
     started = time.time()
-    from . import accounts as accounts_store
-
     sources = await asyncio.to_thread(_region_sources)
     per_account = {
         row["name"]: list(row.get("regions") or [])
@@ -1012,8 +1003,6 @@ def os_available(region: str, os_id: str, account: str | None = None) -> bool:
 
 
 async def available_os_images(region: str, account: str | None = None) -> list[dict]:
-    from .constants import OS_IMAGES
-
     sem = asyncio.Semaphore(8)
 
     async def _one(o: dict):
@@ -1027,34 +1016,11 @@ async def available_os_images(region: str, account: str | None = None) -> list[d
 
 
 def TIERS_SNAPSHOT() -> list[dict]:
-    from .constants import TIERS
-
     return TIERS
 
 
 def _vps_group_name(vps_id: str) -> str:
     return f"kiyoshibot-vps-{str(vps_id).lower()}"[:255]
-
-
-def _instance_vpc_sync(
-    instance_id: str,
-    region: str,
-    account: str | None = None,
-    describe_account: str | None = None,
-) -> str | None:
-    env = _aws_env(region, describe_account)
-    cmd = [
-        "aws", "ec2", "describe-instances",
-        "--region", region,
-        "--instance-ids", instance_id,
-        "--query", "Reservations[].Instances[].VpcId",
-        "--output", "text",
-    ]
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
-    if p.returncode != 0:
-        return None
-    vpc = (p.stdout or "").strip().split()
-    return vpc[0] if vpc else None
 
 
 def attach_security_group_sync(

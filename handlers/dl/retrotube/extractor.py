@@ -3,21 +3,19 @@ import time
 import logging
 from urllib.parse import urlsplit, urlunsplit, urljoin
 from curl_cffi import requests as curl_requests
-
+from handlers.dl.utils import TTLProbeCache
 from utils import scrapling_browser as _sb
 
 from .constants import (
-    UA,
-    _HTTP_TIMEOUT,
-    _PREFERRED_HOSTS,
-    _DECOY_HOSTS,
-    _MIRROR_GROUPS,
-    _MIRROR_EXTRA_HOSTS,
     DEBUG_RETROTUBE,
+    UA,
+    _DECOY_HOSTS,
+    _HTTP_TIMEOUT,
+    _MIRROR_EXTRA_HOSTS,
+    _PREFERRED_HOSTS,
     mirror_domains_for,
 )
-from .packer import _PACKER_RE, _unpack_eval, _deobfuscate_voe_json
-
+from .packer import _PACKER_RE, _deobfuscate_voe_json, _unpack_eval
 log = logging.getLogger(__name__)
 
 
@@ -152,22 +150,7 @@ def _mirror_urls(raw_url: str) -> list:
     return out
 
 
-_VOE_RESOLVE_CACHE: dict = {}
-_VOE_CACHE_TTL = 300.0
-_VOE_CACHE_MAX = 500
-
-
-def _prune_voe_cache():
-    now = time.time()
-    for k in [k for k, v in list(_VOE_RESOLVE_CACHE.items()) if now - v[1] > _VOE_CACHE_TTL]:
-        _VOE_RESOLVE_CACHE.pop(k, None)
-    if len(_VOE_RESOLVE_CACHE) > _VOE_CACHE_MAX:
-        overflow = len(_VOE_RESOLVE_CACHE) - _VOE_CACHE_MAX
-        oldest = sorted(_VOE_RESOLVE_CACHE.items(), key=lambda kv: kv[1][1])[: max(1, overflow)]
-        for k, _ in oldest:
-            _VOE_RESOLVE_CACHE.pop(k, None)
-
-
+_VOE_RESOLVE_CACHE = TTLProbeCache(300.0, max_entries=500)
 def _drop_host_cookies(host: str):
     _sb.clear_cookies(host)
 
@@ -288,14 +271,6 @@ def _fetch_voe_browser(embed_url: str, referer: str = "", timeout_ms: int = 4500
     return last
 
 
-def warmup_rt_browser() -> bool:
-    return _sb.warmup_browser()
-
-
-def close_rt_browser():
-    _sb.close_browser()
-
-
 def _resolve_embed(embed_url: str, referer: str, prefer_gdrive: bool = True):
     
     is_voe = _host(embed_url) in ('voe.sx', 'www.voe.sx')
@@ -344,21 +319,17 @@ def _resolve_embed(embed_url: str, referer: str, prefer_gdrive: bool = True):
     needs_browser = bool(voe_needs or _is_challenge_page(text or ""))
     if needs_browser:
         cache_key = embed_url
-        cached = _VOE_RESOLVE_CACHE.get(cache_key)
-        browser_data = None
-        if cached and (time.time() - cached[1]) < _VOE_CACHE_TTL:
-            browser_data = cached[0]
+        browser_data = _VOE_RESOLVE_CACHE.get(cache_key)
+        if browser_data:
             _dbg("VOE cache hit | %s", embed_url)
         else:
             _dbg("plain HTTP failed, resolving via StealthySession | %s", embed_url)
             browser_data = _fetch_voe_browser(embed_url, referer=referer)
             if browser_data and _browser_data_usable(browser_data):
-                _prune_voe_cache()
-                _VOE_RESOLVE_CACHE[cache_key] = (browser_data, time.time())
+                _VOE_RESOLVE_CACHE.set(cache_key, browser_data)
             else:
                 _dbg("browser resolve produced no media, not cached | %s", embed_url)
                 browser_data = None
-
         if browser_data:
             if browser_data.get("m3u8"):
                 _dbg("m3u8 via request capture | %s", browser_data["m3u8"])

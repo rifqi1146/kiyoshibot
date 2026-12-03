@@ -9,13 +9,9 @@ from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
 from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
 
 from . import extractor as ext
-from .constants import BUNKR_KNOWN_HOSTS, _IMAGE_EXT, _VIDEO_EXT
+from .constants import BUNKR_KNOWN_HOSTS, _IMAGE_EXT
 
 log = logging.getLogger(__name__)
-
-
-def _host_of(url: str) -> str:
-    return (urlsplit((url or "").strip()).hostname or "").lower()
 
 
 def _is_bunkr_host(host: str) -> bool:
@@ -101,7 +97,7 @@ async def bunkr_download(
 
             result = await ext.download_album(
                 items, title, bot, chat_id, status_msg_id, TMP_DIR,
-                tag="bunkr", item_label="media",
+                tag=f"bunkr_{uuid.uuid4().hex[:10]}", item_label="media",
             )
             video_paths = [it["path"] for it in result["items"] if it.get("type") == "video"]
             log.info(
@@ -119,7 +115,7 @@ async def bunkr_download(
             return await ext.download_album(
                 [{"page": raw_url, "name": name, "type": "image"}],
                 title, bot, chat_id, status_msg_id, TMP_DIR,
-                tag="bunkr", item_label="media",
+                tag=f"bunkr_{uuid.uuid4().hex[:10]}", item_label="media",
             )
 
         if fmt_key == "mp3":

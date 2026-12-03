@@ -4,7 +4,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from handlers.join import require_join_or_block
 from utils.http import get_http_session
-from utils.rich_msg import Report, edit_rich, send_rich
+from utils.rich_msg import Report, send_rich
 
 ECB_SOURCE_URL = "https://data.ecb.europa.eu/currency-converter"
 

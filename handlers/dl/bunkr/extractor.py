@@ -10,7 +10,7 @@ from curl_cffi import requests as curl_requests
 from bs4 import BeautifulSoup
 
 from handlers.dl.constants import MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, progress_bar, FileSizeLimitExceeded
+from handlers.dl.utils import FileSizeLimitExceeded, extract_mp3_ffmpeg_sync, progress_bar, sanitize_filename
 from handlers.dl.progress import (
     render_progress_text,
     edit_status,
@@ -232,9 +232,10 @@ async def download_to_file(
             timeout=_HTTP_TIMEOUT, stream=True,
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"Gagal mengunduh Bunkr ({resp.status_code})")
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"Gagal mengunduh Bunkr ({code})")
         return resp
-
     resp = await asyncio.to_thread(_get)
     total = _content_length(resp)
     if total > MAX_TG_SIZE:
@@ -351,8 +352,7 @@ async def download_album(
         )
 
     if status_msg_id:
-        wait = await _safe_edit_status(bot, chat_id, status_msg_id, _render(0))
-
+        await _safe_edit_status(bot, chat_id, status_msg_id, _render(0))
     items: list = []
     failures = 0
     progress_lock = asyncio.Lock()
@@ -418,15 +418,4 @@ async def download_album(
 
 
 def extract_audio(src_path: str, out_path: str) -> str:
-    import subprocess
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-i", src_path, "-vn", "-acodec", "libmp3lame", "-q:a", "2", out_path,
-    ]
-    res = subprocess.run(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=600,
-    )
-    if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
-        raise RuntimeError(f"ffmpeg failed: {(res.stderr or '').strip()[-400:]}")
-    return out_path
+    return extract_mp3_ffmpeg_sync(src_path, out_path, timeout=600, error_msg="ffmpeg failed")

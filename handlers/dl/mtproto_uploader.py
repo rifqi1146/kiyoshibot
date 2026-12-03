@@ -1,100 +1,110 @@
-import os
-import time
-import json
 import asyncio
+import json
 import logging
-from utils.config import BOT_TOKEN
-from telegram.error import RetryAfter
-from .utils import format_size
-from .progress import TransferStats, render_progress_text, log_done
+import os
+import threading
+import time
 
-log=logging.getLogger(__name__)
+from telegram.error import RetryAfter
+from utils.config import BOT_TOKEN
+
+from .progress import TransferStats, log_done, render_progress_text
+from .utils import format_size
+
+log = logging.getLogger(__name__)
 try:
     from telethon import TelegramClient
     from telethon.tl.types import DocumentAttributeVideo
 except Exception as e:
-    TelegramClient=None
-    DocumentAttributeVideo=None
-    log.warning("Telethon import failed | err=%r",e)
+    TelegramClient = None
+    DocumentAttributeVideo = None
+    log.warning("Telethon import failed | err=%r", e)
 try:
     from FastTelethonhelper.FastTelethon import upload_file as fast_upload_file
 except Exception as e:
-    fast_upload_file=None
-    log.warning("FastTelethonhelper import failed | err=%r",e)
+    fast_upload_file = None
+    log.warning("FastTelethonhelper import failed | err=%r", e)
 
-_CLIENT=None
-_CLIENT_LOCK=asyncio.Lock()
-_PROGRESS_LOCKS={}
-_SESSION_NAME=os.getenv("MTPROTO_SESSION","tgdata/mtproto_bot")
-_ENABLED=os.getenv("MTPROTO_UPLOAD","1").lower() not in ("0","false","off","no")
-_FAST_STATE_FILE=os.getenv("MTPROTO_FAST_STATE_FILE","tgdata/fasttelethon.json")
-_FAST_UPLOAD_DEFAULT=os.getenv("MTPROTO_FAST_UPLOAD","1").lower() in ("1","true","on","yes")
-_PROGRESS_MIN_BYTES=int(os.getenv("MTPROTO_PROGRESS_MIN_BYTES",str(5*1024*1024)))
-_PROGRESS_SMALL_LIMIT=int(os.getenv("MTPROTO_PROGRESS_SMALL_LIMIT",str(100*1024*1024)))
-_PROGRESS_SMALL_INTERVAL=float(os.getenv("MTPROTO_PROGRESS_SMALL_INTERVAL","5.0"))
-_PROGRESS_LARGE_INTERVAL=float(os.getenv("MTPROTO_PROGRESS_LARGE_INTERVAL","10.0"))
-_PROGRESS_STEP=float(os.getenv("MTPROTO_PROGRESS_STEP","5"))
-_PART_SIZE_KB=max(32,min(int(os.getenv("MTPROTO_PART_SIZE_KB","512")),512))
-_FAST_UPLOAD_ENABLED=None
-
-def _progress_interval(file_size:int)->float:
-    return _PROGRESS_SMALL_INTERVAL if file_size<_PROGRESS_SMALL_LIMIT else _PROGRESS_LARGE_INTERVAL
-
-def _get_progress_lock(key):
-    lock=_PROGRESS_LOCKS.get(key)
-    if lock is None:
-        lock=asyncio.Lock()
-        _PROGRESS_LOCKS[key]=lock
-    return lock
-
-def _drop_progress_lock(key):
-    lock=_PROGRESS_LOCKS.get(key)
-    if lock and not lock.locked():
-        _PROGRESS_LOCKS.pop(key,None)
-
-def _load_fast_upload_enabled()->bool:
-    try:
-        if os.path.exists(_FAST_STATE_FILE):
-            with open(_FAST_STATE_FILE,"r",encoding="utf-8") as f:
-                data=json.load(f)
-            return bool(data.get("enabled",_FAST_UPLOAD_DEFAULT))
-    except Exception as e:
-        log.warning("Failed to load FastTelethon state | file=%s err=%r",_FAST_STATE_FILE,e)
-    return bool(_FAST_UPLOAD_DEFAULT)
-
-def is_fasttelethon_enabled()->bool:
-    global _FAST_UPLOAD_ENABLED
-    if _FAST_UPLOAD_ENABLED is None:
-        _FAST_UPLOAD_ENABLED=_load_fast_upload_enabled()
-    return bool(_FAST_UPLOAD_ENABLED)
-
-import threading
+_CLIENT = None
+_CLIENT_LOCK = asyncio.Lock()
+_PROGRESS_LOCKS = {}
+_SESSION_NAME = os.getenv("MTPROTO_SESSION", "tgdata/mtproto_bot")
+_ENABLED = os.getenv("MTPROTO_UPLOAD", "1").lower() not in ("0", "false", "off", "no")
+_FAST_STATE_FILE = os.getenv("MTPROTO_FAST_STATE_FILE", "tgdata/fasttelethon.json")
+_FAST_UPLOAD_DEFAULT = os.getenv("MTPROTO_FAST_UPLOAD", "1").lower() in ("1", "true", "on", "yes")
+_PROGRESS_MIN_BYTES = int(os.getenv("MTPROTO_PROGRESS_MIN_BYTES", str(5 * 1024 * 1024)))
+_PROGRESS_SMALL_LIMIT = int(os.getenv("MTPROTO_PROGRESS_SMALL_LIMIT", str(100 * 1024 * 1024)))
+_PROGRESS_SMALL_INTERVAL = float(os.getenv("MTPROTO_PROGRESS_SMALL_INTERVAL", "5.0"))
+_PROGRESS_LARGE_INTERVAL = float(os.getenv("MTPROTO_PROGRESS_LARGE_INTERVAL", "10.0"))
+_PROGRESS_STEP = float(os.getenv("MTPROTO_PROGRESS_STEP", "5"))
+_PART_SIZE_KB = max(32, min(int(os.getenv("MTPROTO_PART_SIZE_KB", "512")), 512))
+_FAST_UPLOAD_ENABLED = None
 _fast_lock = threading.Lock()
 
-def is_fasttelethon_available()->bool:
+
+def _progress_interval(file_size: int) -> float:
+    return _PROGRESS_SMALL_INTERVAL if file_size < _PROGRESS_SMALL_LIMIT else _PROGRESS_LARGE_INTERVAL
+
+
+def _get_progress_lock(key):
+    lock = _PROGRESS_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PROGRESS_LOCKS[key] = lock
+    return lock
+
+
+def _drop_progress_lock(key):
+    lock = _PROGRESS_LOCKS.get(key)
+    if lock and not lock.locked():
+        _PROGRESS_LOCKS.pop(key, None)
+
+
+def _load_fast_upload_enabled() -> bool:
+    try:
+        if os.path.exists(_FAST_STATE_FILE):
+            with open(_FAST_STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return bool(data.get("enabled", _FAST_UPLOAD_DEFAULT))
+    except Exception as e:
+        log.warning("Failed to load FastTelethon state | file=%s err=%r", _FAST_STATE_FILE, e)
+    return bool(_FAST_UPLOAD_DEFAULT)
+
+
+def is_fasttelethon_enabled() -> bool:
+    global _FAST_UPLOAD_ENABLED
+    if _FAST_UPLOAD_ENABLED is None:
+        _FAST_UPLOAD_ENABLED = _load_fast_upload_enabled()
+    return bool(_FAST_UPLOAD_ENABLED)
+
+
+def is_fasttelethon_available() -> bool:
     return fast_upload_file is not None
 
-def set_fasttelethon_enabled(enabled:bool)->bool:
+
+def set_fasttelethon_enabled(enabled: bool) -> bool:
     global _FAST_UPLOAD_ENABLED
     with _fast_lock:
-        _FAST_UPLOAD_ENABLED=bool(enabled)
+        _FAST_UPLOAD_ENABLED = bool(enabled)
         try:
-            os.makedirs(os.path.dirname(_FAST_STATE_FILE) or ".",exist_ok=True)
-            tmp=f"{_FAST_STATE_FILE}.tmp"
-            with open(tmp,"w",encoding="utf-8") as f:
-                json.dump({"enabled":bool(enabled),"updated_at":int(time.time())},f)
-            os.replace(tmp,_FAST_STATE_FILE)
+            os.makedirs(os.path.dirname(_FAST_STATE_FILE) or ".", exist_ok=True)
+            tmp = f"{_FAST_STATE_FILE}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"enabled": bool(enabled), "updated_at": int(time.time())}, f)
+            os.replace(tmp, _FAST_STATE_FILE)
         except Exception as e:
-            log.warning("Failed to save FastTelethon state | file=%s err=%r",_FAST_STATE_FILE,e)
+            log.warning("Failed to save FastTelethon state | file=%s err=%r", _FAST_STATE_FILE, e)
     return _FAST_UPLOAD_ENABLED
 
-async def _disconnect_client(client,label:str):
+
+async def _disconnect_client(client, label: str):
     try:
         if client and client.is_connected():
             await client.disconnect()
-            log.info("MTProto uploader disconnected | reason=%s",label)
+            log.info("MTProto uploader disconnected | reason=%s", label)
     except Exception as e:
-        log.warning("MTProto uploader disconnect failed | reason=%s err=%r",label,e)
+        log.warning("MTProto uploader disconnect failed | reason=%s err=%r", label, e)
+
 
 async def _get_client():
     global _CLIENT
@@ -102,18 +112,18 @@ async def _get_client():
         raise RuntimeError("MTProto upload disabled")
     if TelegramClient is None:
         raise RuntimeError("Telethon is not installed")
-    api_id=os.getenv("TG_API_ID") or os.getenv("API_ID")
-    api_hash=os.getenv("TG_API_HASH") or os.getenv("API_HASH")
+    api_id = os.getenv("TG_API_ID") or os.getenv("API_ID")
+    api_hash = os.getenv("TG_API_HASH") or os.getenv("API_HASH")
     if not api_id or not api_hash:
         raise RuntimeError("TG_API_ID/TG_API_HASH is not configured")
     async with _CLIENT_LOCK:
         if _CLIENT and _CLIENT.is_connected():
             return _CLIENT
         if _CLIENT:
-            await _disconnect_client(_CLIENT,"reconnect")
-            _CLIENT=None
-        os.makedirs(os.path.dirname(_SESSION_NAME) or ".",exist_ok=True)
-        _CLIENT=TelegramClient(_SESSION_NAME,int(api_id),api_hash)
+            await _disconnect_client(_CLIENT, "reconnect")
+            _CLIENT = None
+        os.makedirs(os.path.dirname(_SESSION_NAME) or ".", exist_ok=True)
+        _CLIENT = TelegramClient(_SESSION_NAME, int(api_id), api_hash)
         await _CLIENT.start(bot_token=BOT_TOKEN)
         log.info(
             "MTProto uploader ready | session=%s part_size=%sKB fast=%s fast_available=%s",
@@ -124,25 +134,28 @@ async def _get_client():
         )
         return _CLIENT
 
-async def _resolve_entity(client,chat_id):
+
+async def _resolve_entity(client, chat_id):
     try:
         return await client.get_input_entity(chat_id)
     except Exception as e:
-        log.warning("MTProto get_input_entity failed | chat_id=%s err=%r",chat_id,e)
+        log.warning("MTProto get_input_entity failed | chat_id=%s err=%r", chat_id, e)
     try:
         async for dialog in client.iter_dialogs(limit=300):
-            entity=dialog.entity
-            entity_id=getattr(entity,"id",None)
-            if entity_id and int(f"-100{entity_id}")==int(chat_id):
+            entity = dialog.entity
+            entity_id = getattr(entity, "id", None)
+            if entity_id and int(f"-100{entity_id}") == int(chat_id):
                 return await client.get_input_entity(entity)
     except Exception as e:
-        log.warning("MTProto iter_dialogs resolve failed | chat_id=%s err=%r",chat_id,e)
+        log.warning("MTProto iter_dialogs resolve failed | chat_id=%s err=%r", chat_id, e)
     return chat_id
 
-async def fetch_messages_raw(chat_id,ids):
-    client=await _get_client()
-    entity=await _resolve_entity(client,chat_id)
-    return await client.get_messages(entity,ids=ids)
+
+async def fetch_messages_raw(chat_id, ids):
+    client = await _get_client()
+    entity = await _resolve_entity(client, chat_id)
+    return await client.get_messages(entity, ids=ids)
+
 
 async def warmup_mtproto_uploader(app=None):
     if not _ENABLED:
@@ -152,118 +165,146 @@ async def warmup_mtproto_uploader(app=None):
         await _get_client()
         log.info("MTProto uploader warmup done")
     except Exception as e:
-        log.warning("MTProto uploader warmup failed | err=%r",e)
+        log.warning("MTProto uploader warmup failed | err=%r", e)
+
 
 async def shutdown_mtproto_uploader(app=None):
     global _CLIENT
-    await _disconnect_client(_CLIENT,"shutdown")
-    _CLIENT=None
+    await _disconnect_client(_CLIENT, "shutdown")
+    _CLIENT = None
 
-async def _safe_edit_upload(bot,chat_id,message_id,current,total,started,label="Uploading video"):
+
+async def _safe_edit_upload(bot, chat_id, message_id, current, total, started, label="Uploading video"):
     if not message_id:
         return
-    key=(int(chat_id),int(message_id))
-    lock=_get_progress_lock(key)
+    key = (int(chat_id), int(message_id))
+    lock = _get_progress_lock(key)
     async with lock:
         try:
-            current=max(int(current or 0),0)
-            total=max(int(total or 0),0)
-            elapsed=max(time.monotonic()-started,0.001)
-            speed=current/elapsed
-            remaining=max(total-current,0)
-            eta=(remaining/speed) if speed>0 and total else None
-            text=render_progress_text(
+            current = max(int(current or 0), 0)
+            total = max(int(total or 0), 0)
+            elapsed = max(time.monotonic() - started, 0.001)
+            speed = current / elapsed
+            remaining = max(total - current, 0)
+            eta = (remaining / speed) if speed > 0 and total else None
+            text = render_progress_text(
                 label,
                 downloaded=current,
                 total=total,
                 speed_bps=speed,
                 eta_seconds=eta,
             )
-            await bot.edit_message_text(chat_id=chat_id,message_id=message_id,text=text,parse_mode="HTML",disable_web_page_preview=True)
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
         except RetryAfter as e:
-            wait=max(int(getattr(e,"retry_after",1)),1)
-            log.warning("MTProto progress RetryAfter | chat_id=%s wait=%s",chat_id,wait)
-            await asyncio.sleep(wait+1)
+            wait = max(int(getattr(e, "retry_after", 1)), 1)
+            log.warning("MTProto progress RetryAfter | chat_id=%s wait=%s", chat_id, wait)
+            await asyncio.sleep(wait + 1)
         except Exception as e:
             if "message is not modified" not in str(e).lower():
-                log.warning("MTProto upload progress edit failed | chat_id=%s err=%r",chat_id,e)
+                log.warning("MTProto upload progress edit failed | chat_id=%s err=%r", chat_id, e)
 
-def _make_progress_callback(bot,chat_id,status_msg_id,file_size,started,show_progress,interval,label):
-    state={"last_ts":0.0,"last_pct":-1.0,"task":None}
-    stats=TransferStats(file_size,started=started)
-    loop=asyncio.get_running_loop()
-    def progress_callback(current,total):
+
+def _make_progress_callback(bot, chat_id, status_msg_id, file_size, started, show_progress, interval, label):
+    state = {"last_ts": 0.0, "last_pct": -1.0, "task": None}
+    stats = TransferStats(file_size, started=started)
+    loop = asyncio.get_running_loop()
+
+    def progress_callback(current, total):
         if not total:
             return
-        if file_size and total<file_size*0.8:
+        if file_size and total < file_size * 0.8:
             return
-        now=time.monotonic()
-        current=max(int(current or 0),0)
-        total=max(int(total or 0),0)
-        pct=(current/total*100) if total else 0
-        stats.total=total
-        stats.sample(current,now=now)
-        if stats.should_log(interval,now=now):
-            stats.log("MTProto upload",label=label)
+        now = time.monotonic()
+        current = max(int(current or 0), 0)
+        total = max(int(total or 0), 0)
+        pct = (current / total * 100) if total else 0
+        stats.total = total
+        stats.sample(current, now=now)
+        if stats.should_log(interval, now=now):
+            stats.log("MTProto upload", label=label)
         if not show_progress:
             return
-        if pct<100 and now-state["last_ts"]<interval:
+        if pct < 100 and now - state["last_ts"] < interval:
             return
-        if pct<100 and state["last_pct"]>=0 and pct-state["last_pct"]<_PROGRESS_STEP:
+        if pct < 100 and state["last_pct"] >= 0 and pct - state["last_pct"] < _PROGRESS_STEP:
             return
         if state["task"] and not state["task"].done():
             return
-        state["last_ts"]=now
-        state["last_pct"]=pct
-        state["task"]=loop.create_task(_safe_edit_upload(bot,chat_id,status_msg_id,current,total,started,label=label))
-    return progress_callback,state
+        state["last_ts"] = now
+        state["last_pct"] = pct
+        state["task"] = loop.create_task(_safe_edit_upload(bot, chat_id, status_msg_id, current, total, started, label=label))
 
-async def _wait_last_progress_task(state:dict):
-    task=state.get("task")
+    return progress_callback, state
+
+
+async def _wait_last_progress_task(state: dict):
+    task = state.get("task")
     if task:
-        await asyncio.gather(task,return_exceptions=True)
+        await asyncio.gather(task, return_exceptions=True)
 
-def _close_file_handle(fh,path:str):
+
+def _close_file_handle(fh, path: str):
     try:
         fh.close()
     except Exception as e:
-        log.warning("Failed to close upload file handle | file=%s err=%r",os.path.basename(path),e)
+        log.warning("Failed to close upload file handle | file=%s err=%r", os.path.basename(path), e)
 
-async def _fast_upload_video(client,file_path,progress_callback):
+
+async def _fast_upload_video(client, file_path, progress_callback):
     if not is_fasttelethon_enabled():
         return None
     if fast_upload_file is None:
         raise RuntimeError("FastTelethonhelper is not installed")
-    name=os.path.basename(file_path) or "video.mp4"
-    log.info("FastTelethon upload start | file=%s",name)
-    f=open(file_path,"rb")
+    name = os.path.basename(file_path) or "video.mp4"
+    log.info("FastTelethon upload start | file=%s", name)
+    f = open(file_path, "rb")
     try:
-        uploaded=await fast_upload_file(client=client,file=f,name=name,progress_callback=progress_callback)
+        uploaded = await fast_upload_file(client=client, file=f, name=name, progress_callback=progress_callback)
     finally:
-        _close_file_handle(f,file_path)
-    log.info("FastTelethon upload done | file=%s",name)
+        _close_file_handle(f, file_path)
+    log.info("FastTelethon upload done | file=%s", name)
     return uploaded
 
-async def try_send_video_via_mtproto(bot,chat_id,status_msg_id,file_path,caption,reply_to=None,message_thread_id=None,duration=None,width=None,height=None,thumb_path=None,has_spoiler=False):
+
+async def try_send_video_via_mtproto(
+    bot,
+    chat_id,
+    status_msg_id,
+    file_path,
+    caption,
+    reply_to=None,
+    message_thread_id=None,
+    duration=None,
+    width=None,
+    height=None,
+    thumb_path=None,
+    has_spoiler=False,
+):
     if not _ENABLED:
         return False
     if not file_path or not os.path.exists(file_path):
         return False
-    key=(int(chat_id),int(status_msg_id) if status_msg_id else 0)
-    file_size=os.path.getsize(file_path)
-    show_progress=bool(status_msg_id) and file_size>=_PROGRESS_MIN_BYTES
-    interval=_progress_interval(file_size)
-    started=time.monotonic()
-    fast_used=False
-    state={"task":None}
+    key = (int(chat_id), int(status_msg_id) if status_msg_id else 0)
+    file_size = os.path.getsize(file_path)
+    show_progress = bool(status_msg_id) and file_size >= _PROGRESS_MIN_BYTES
+    interval = _progress_interval(file_size)
+    started = time.monotonic()
+    fast_used = False
+    state = {"task": None}
     try:
-        client=await _get_client()
-        entity=await _resolve_entity(client,chat_id)
-        attrs=[]
+        client = await _get_client()
+        entity = await _resolve_entity(client, chat_id)
+        attrs = []
         if DocumentAttributeVideo and duration and width and height:
-            attrs.append(DocumentAttributeVideo(duration=int(duration),w=int(width),h=int(height),supports_streaming=True))
-        label="Uploading video"
-        progress_callback,state=_make_progress_callback(bot,chat_id,status_msg_id,file_size,started,show_progress,interval,label)
+            attrs.append(DocumentAttributeVideo(duration=int(duration), w=int(width), h=int(height), supports_streaming=True))
+        label = "Uploading video"
+        progress_callback, state = _make_progress_callback(bot, chat_id, status_msg_id, file_size, started, show_progress, interval, label)
         log.info(
             "MTProto upload start | chat_id=%s file=%s size=%s progress=%s interval=%.1fs part_size=%sKB fast=%s fast_available=%s",
             chat_id,
@@ -275,11 +316,11 @@ async def try_send_video_via_mtproto(bot,chat_id,status_msg_id,file_path,caption
             is_fasttelethon_enabled(),
             is_fasttelethon_available(),
         )
-        uploaded_file=None
+        uploaded_file = None
         if is_fasttelethon_enabled():
             try:
-                uploaded_file=await _fast_upload_video(client,file_path,progress_callback)
-                fast_used=uploaded_file is not None
+                uploaded_file = await _fast_upload_video(client, file_path, progress_callback)
+                fast_used = uploaded_file is not None
                 await _wait_last_progress_task(state)
             except Exception as e:
                 log.warning(
@@ -288,33 +329,33 @@ async def try_send_video_via_mtproto(bot,chat_id,status_msg_id,file_path,caption
                     os.path.basename(file_path),
                     e,
                 )
-                started=time.monotonic()
-                progress_callback,state=_make_progress_callback(bot,chat_id,status_msg_id,file_size,started,show_progress,interval,"Uploading video")
-        send_kwargs={
-            "entity":entity,
-            "file":uploaded_file or file_path,
-            "caption":caption,
-            "parse_mode":"html",
-            "force_document":False,
-            "supports_streaming":True,
-            "attributes":attrs or None,
-            "thumb":thumb_path if thumb_path and os.path.exists(thumb_path) else None,
-            "reply_to":reply_to,
+                started = time.monotonic()
+                progress_callback, state = _make_progress_callback(bot, chat_id, status_msg_id, file_size, started, show_progress, interval, "Uploading video")
+        send_kwargs = {
+            "entity": entity,
+            "file": uploaded_file or file_path,
+            "caption": caption,
+            "parse_mode": "html",
+            "force_document": False,
+            "supports_streaming": True,
+            "attributes": attrs or None,
+            "thumb": thumb_path if thumb_path and os.path.exists(thumb_path) else None,
+            "reply_to": reply_to,
         }
         if has_spoiler:
-            send_kwargs["spoiler"]=True
+            send_kwargs["spoiler"] = True
         if uploaded_file is None:
-            send_kwargs["progress_callback"]=progress_callback
-            send_kwargs["part_size_kb"]=_PART_SIZE_KB
+            send_kwargs["progress_callback"] = progress_callback
+            send_kwargs["part_size_kb"] = _PART_SIZE_KB
         await client.send_file(**send_kwargs)
         await _wait_last_progress_task(state)
-        elapsed=time.monotonic()-started
-        avg=file_size/max(elapsed,0.001)
-        log_done("MTProto upload",label=os.path.basename(file_path),size=file_size,elapsed=elapsed,avg_bps=avg)
-        log.debug("MTProto upload transport | chat_id=%s fast=%s",chat_id,fast_used)
+        elapsed = time.monotonic() - started
+        avg = file_size / max(elapsed, 0.001)
+        log_done("MTProto upload", label=os.path.basename(file_path), size=file_size, elapsed=elapsed, avg_bps=avg)
+        log.debug("MTProto upload transport | chat_id=%s fast=%s", chat_id, fast_used)
         return True
     except Exception as e:
-        log.warning("MTProto upload failed, fallback to PTB | chat_id=%s file=%s err=%r",chat_id,os.path.basename(file_path),e)
+        log.warning("MTProto upload failed, fallback to PTB | chat_id=%s file=%s err=%r", chat_id, os.path.basename(file_path), e)
         return False
     finally:
         await _wait_last_progress_task(state)

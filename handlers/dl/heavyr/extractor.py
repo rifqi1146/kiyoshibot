@@ -8,10 +8,9 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
 
 from handlers.dl.constants import MAX_TG_SIZE
+from handlers.dl.proc import DEVNULL, PIPE, resolve_aria2, spawn_process
 from handlers.dl.progress import TransferStats
-from handlers.dl.proc import spawn_process, DEVNULL, PIPE
 from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
-
 from .constants import (
     UA,
     HTTP_TIMEOUT,
@@ -224,73 +223,71 @@ def scrape_post(url: str) -> dict:
     if not vid:
         raise RuntimeError(f"Not a valid Heavy-R video URL: {url}")
 
-    session = curl_requests.Session(
+    with curl_requests.Session(
         impersonate="chrome", headers={"User-Agent": UA}
-    )
-
-    title = ""
-    thumbnail = ""
-    source = ""
-    source_type = ""
-    referer = HEAVYR_REFERER
-    duration = 0
-    filesize = 0
-    hls_playlist = ""
-
-    if _looks_like_post_page(url):
-        post = _fetch_post_page(url, session)
-        if post:
-            title = post["title"]
-            thumbnail = post["thumbnail"]
-            src = post["source"]
-            low = src.lower()
-            if ".mp4" in low:
-                source, source_type = src, "mp4"
-            elif ".m3u8" in low:
-                hls_playlist = src
-                log.debug("HeavyR post menyajikan HLS | vid=%s", vid)
-            referer = url
-        else:
-            log.debug("HeavyR post bukan halaman video | url=%s", url)
-
-    if source_type != "mp4":
-        emb = _fetch_embed_page(vid, session)
-        if emb:
-            source, source_type = emb["source"], "mp4"
-            if not title:
-                title = emb["title"]
-            if not thumbnail:
-                thumbnail = emb["poster"]
-            log.info("HeavyR resolve via embed MP4 | vid=%s", vid)
-
-    if source_type != "mp4" and hls_playlist:
-        m4s_url, filesize, duration = _resolve_hls(hls_playlist, session)
-        source, source_type = m4s_url, "hls_m4s"
+    ) as session:
+        title = ""
+        thumbnail = ""
+        source = ""
+        source_type = ""
         referer = HEAVYR_REFERER
-        log.info("HeavyR resolve via file m4s | vid=%s", vid)
+        duration = 0
+        filesize = 0
+        hls_playlist = ""
 
-    if not source:
-        raise FileNotFoundError(
-            f"Heavy-R: video {vid} not found or unsupported host"
-        )
+        if _looks_like_post_page(url):
+            post = _fetch_post_page(url, session)
+            if post:
+                title = post["title"]
+                thumbnail = post["thumbnail"]
+                src = post["source"]
+                low = src.lower()
+                if ".mp4" in low:
+                    source, source_type = src, "mp4"
+                elif ".m3u8" in low:
+                    hls_playlist = src
+                    log.debug("HeavyR post menyajikan HLS | vid=%s", vid)
+                referer = url
+            else:
+                log.debug("HeavyR post bukan halaman video | url=%s", url)
 
-    if source_type == "mp4":
-        filesize = _probe_size(source, referer, session)
+        if source_type != "mp4":
+            emb = _fetch_embed_page(vid, session)
+            if emb:
+                source, source_type = emb["source"], "mp4"
+                if not title:
+                    title = emb["title"]
+                if not thumbnail:
+                    thumbnail = emb["poster"]
+                log.info("HeavyR resolve via embed MP4 | vid=%s", vid)
 
-    title = sanitize_filename(title or f"Heavy-R {vid}", 100)
+        if source_type != "mp4" and hls_playlist:
+            m4s_url, filesize, duration = _resolve_hls(hls_playlist, session)
+            source, source_type = m4s_url, "hls_m4s"
+            referer = HEAVYR_REFERER
+            log.info("HeavyR resolve via file m4s | vid=%s", vid)
 
-    return {
-        "title": title,
-        "duration": duration,
-        "thumbnail": thumbnail,
-        "width": 1280,
-        "height": 720,
-        "download_url": source,
-        "referer": referer,
-        "filesize": filesize,
-        "source_type": source_type,
-    }
+        if not source:
+            raise FileNotFoundError(
+                f"Heavy-R: video {vid} not found or unsupported host"
+            )
 
+        if source_type == "mp4":
+            filesize = _probe_size(source, referer, session)
+
+        title = sanitize_filename(title or f"Heavy-R {vid}", 100)
+
+        return {
+            "title": title,
+            "duration": duration,
+            "thumbnail": thumbnail,
+            "width": 1280,
+            "height": 720,
+            "download_url": source,
+            "referer": referer,
+            "filesize": filesize,
+            "source_type": source_type,
+        }
 
 async def _download_aria2c(
     dl_url: str,
@@ -303,8 +300,7 @@ async def _download_aria2c(
     title: str,
     notify: bool,
 ) -> bool:
-    from handlers.dl.aria2 import _resolve_aria2
-    aria2 = _resolve_aria2()
+    aria2 = resolve_aria2()
     if not aria2:
         return False
 
@@ -327,6 +323,7 @@ async def _download_aria2c(
     cmd += [
         f"--dir={out_dir}",
         f"--out={out_file}",
+        "--",
         dl_url,
     ]
 
@@ -337,17 +334,20 @@ async def _download_aria2c(
     )
 
     stats = TransferStats(total_size)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    timeout = HTTP_TIMEOUT * 12
 
     async def _poll_progress():
         while proc.returncode is None:
+            if (loop.time() - started) > timeout:
+                proc.kill()
+                return
             if os.path.exists(out_path):
                 cur_size = os.path.getsize(out_path)
                 stats.sample(cur_size)
                 if cur_size > MAX_TG_SIZE:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                    proc.kill()
                     raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
                 if notify and status_msg_id:
                     await stats.emit(
@@ -369,7 +369,8 @@ async def _download_aria2c(
         await poll_task
     except asyncio.CancelledError:
         pass
-
+    if (loop.time() - started) > timeout and proc.returncode != 0:
+        raise RuntimeError(f"aria2c timeout after {timeout}s")
     if proc.returncode != 0 or not os.path.exists(out_path):
         err = (stderr_b or b"").decode("utf-8", errors="ignore").strip()
         log.warning("HeavyR aria2c failed | code=%s err=%s", proc.returncode, err[:200])
@@ -445,7 +446,9 @@ async def download_video(
             timeout=HTTP_TIMEOUT,
         )
         if resp.status_code not in (200, 206):
-            raise RuntimeError(f"HTTP {resp.status_code} saat mengunduh video Heavy-R.")
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP {code} saat mengunduh video Heavy-R.")
         return resp
 
     resp = await asyncio.to_thread(_get)
@@ -465,17 +468,17 @@ async def download_video(
     stats = TransferStats(total)
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 512):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                stats.sample(stats.downloaded + len(chunk))
-                if stats.downloaded > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
-        resp.close()
-
+        try:
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 512):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    stats.sample(stats.downloaded + len(chunk))
+                    if stats.downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            resp.close()
     if notify and status_msg_id:
         await stats.emit(
             bot=bot,

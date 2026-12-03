@@ -13,14 +13,6 @@ def dl_keyboard(dl_id: str):
     )
 
 
-def yt_engine_keyboard(dl_id: str):
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("Use yt-dlp", callback_data=f"dlengine:{dl_id}:ytdlp")],
-            [InlineKeyboardButton("Cancel", callback_data=f"dl:{dl_id}:cancel")],
-        ]
-    )
-
 
 def res_keyboard(dl_id: str, res_list: list[dict]):
     rows = []
@@ -44,14 +36,14 @@ def autodl_detect_keyboard(dl_id: str):
         ]
     )
     
-def tiktok_slideshow_keyboard(dl_id:str,has_audio:bool=True):
-    rows=[
+def tiktok_slideshow_keyboard(dl_id: str, has_audio: bool = True):
+    rows = [
         [
-            InlineKeyboardButton("Images",callback_data=f"ttslide:{dl_id}:images"),
-            InlineKeyboardButton("Video",callback_data=f"ttslide:{dl_id}:video"),
+            InlineKeyboardButton("Images", callback_data=f"ttslide:{dl_id}:images"),
+            InlineKeyboardButton("Video", callback_data=f"ttslide:{dl_id}:video"),
         ]
     ]
     if has_audio:
-        rows.append([InlineKeyboardButton("Audio",callback_data=f"ttslide:{dl_id}:audio")])
-    rows.append([InlineKeyboardButton("Cancel",callback_data=f"ttslide:{dl_id}:cancel")])
+        rows.append([InlineKeyboardButton("Audio", callback_data=f"ttslide:{dl_id}:audio")])
+    rows.append([InlineKeyboardButton("Cancel", callback_data=f"ttslide:{dl_id}:cancel")])
     return InlineKeyboardMarkup(rows)

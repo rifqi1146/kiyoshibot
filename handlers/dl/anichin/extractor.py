@@ -1,12 +1,15 @@
+import base64
 import html as html_mod
 import json
 import logging
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
+from handlers.dl.retrotube.packer import _PACKER_RE, _unpack_eval
+from utils import scrapling_browser as _sb
 
 from .constants import (
     CAPTCHA_SHORTENER_HOSTS,
@@ -38,8 +41,13 @@ def _header_safe(value: str) -> str:
         value.encode("latin-1")
         return value
     except UnicodeEncodeError:
-        from urllib.parse import quote
         return quote(value, safe=":/?#[]@!$&'()*+,;=%~.-_")
+
+def _is_cf_challenge(status: int, text: str) -> bool:
+    if status not in (403, 503):
+        return False
+    low = (text or "").lower()
+    return "just a moment" in low or "challenges.cloudflare.com" in low or "cf-browser-verification" in low
 
 
 def _get(url: str, referer: str = "", timeout: float | None = None) -> tuple[int, str, str]:
@@ -48,19 +56,22 @@ def _get(url: str, referer: str = "", timeout: float | None = None) -> tuple[int
         headers["Referer"] = _header_safe(referer)
     try:
         r = _http().get(url, headers=headers, timeout=timeout or HTTP_TIMEOUT, allow_redirects=True)
-        return r.status_code, (r.text or ""), str(r.url)
+        body = r.text or ""
+        if _is_cf_challenge(r.status_code, body):
+            log.info("Anichin Cloudflare challenge detected, falling back to browser | url=%s", url)
+            html_sb = _sb.fetch_html(url, referer=referer, solve_cloudflare=True, timeout_ms=45000)
+            if html_sb and not _is_cf_challenge(403, html_sb):
+                return 200, html_sb, url
+        return r.status_code, body, str(r.url)
     except Exception as e:
         log.warning("Anichin GET failed | url=%s err=%r", url, e)
         return 0, "", url
-
 
 def _clean(text: str) -> str:
     return " ".join((text or "").split())
 
 
 def scrape_post(url: str) -> dict:
-    import base64
-
     code, raw, _ = _get(url)
     if code != 200 or not raw:
         raise RuntimeError(f"HTTP {code} while fetching Anichin page")
@@ -122,8 +133,6 @@ def scrape_post(url: str) -> dict:
 
 
 def resolve_shortener(url: str, referer: str = "") -> str:
-    import base64
-
     u = (url or "").strip()
     if not u:
         return ""
@@ -379,48 +388,6 @@ def pick_best_host(hosts: list[dict]) -> dict | None:
     return hosts[0]
 
 
-def resolve_download_url(mirror_url: str, label: str = "", referer: str = "") -> dict:
-    target = resolve_shortener(mirror_url, referer=referer)
-    if not target:
-        return {}
-
-    files_list = []
-    if "mirrored.to/multilinks/" in target:
-        files_list = resolve_multilinks(target)
-    elif "mirrored.to/files/" in target:
-        files_list = [{"label": label, "name": target.rsplit("/", 1)[-1], "files_url": target}]
-    if not files_list:
-        return {}
-
-    chosen_files = None
-    if label:
-        for f in files_list:
-            if (f.get("label") or "").lower() == label.lower():
-                chosen_files = f
-                break
-    if not chosen_files:
-        chosen_files = files_list[0]
-
-    hosts = resolve_host_links(chosen_files["files_url"])
-    if not hosts:
-        return {}
-
-    entry = pick_best_host(hosts)
-    if not entry:
-        return {}
-
-    real = resolve_out_url(entry, referer=chosen_files["files_url"])
-    if not real:
-        return {}
-
-    return {
-        "url": real,
-        "host": entry.get("host") or "",
-        "label": chosen_files.get("label") or label,
-        "name": chosen_files.get("name") or "",
-    }
-
-
 def resolve_all_candidates(mirror_url: str, label: str = "", referer: str = "") -> list[dict]:
     target = resolve_shortener(mirror_url, referer=referer)
     if not target:
@@ -596,8 +563,6 @@ def _streamwish_direct(url: str) -> str:
 
 
 def _filesdl_direct(url: str, referer: str = "") -> str:
-    import re as _re
-
     body = ""
     for payload in ({"fn": "File", "cn": "SG"}, None):
         try:
@@ -620,45 +585,13 @@ def _filesdl_direct(url: str, referer: str = "") -> str:
             break
     if not body:
         return ""
-    m = _re.search(r'URL=([^"\'>\s]+)', body, _re.I)
+    m = re.search(r'URL=([^"\'>\s]+)', body, re.I)
     if m:
         target = m.group(1).strip()
         if target.startswith("//"):
             target = "https:" + target
         return target
     return ""
-
-
-def parse_stream_servers(html: str) -> list[dict]:
-    import base64
-
-    if not html:
-        return []
-    soup = BeautifulSoup(html, "html.parser")
-    sel = soup.select_one("select.mirror")
-    if not sel:
-        return []
-    out = []
-    seen = set()
-    for opt in sel.select("option"):
-        val = (opt.get("value") or "").strip()
-        if not val:
-            continue
-        try:
-            dec = base64.b64decode(val).decode("utf-8", "replace")
-        except Exception:
-            continue
-        m = re.search(r'(?:SRC|src)=["\']?([^"\'\s>]+)', dec)
-        if not m:
-            continue
-        u = m.group(1).strip()
-        if not u or u.startswith("data:") or u in seen:
-            continue
-        if u.startswith("//"):
-            u = "https:" + u
-        seen.add(u)
-        out.append({"label": _clean(opt.get_text(" ", strip=True)) or "server", "url": u})
-    return out
 
 
 def resolve_rumble(embed_url: str, target_height: int = 720) -> dict:
@@ -700,7 +633,6 @@ def resolve_rumble(embed_url: str, target_height: int = 720) -> dict:
     if code_hls != 200 or not raw_hls:
         return {}
 
-    from urllib.parse import urljoin
     variants = []
     lines = [l.strip() for l in raw_hls.splitlines() if l.strip()]
     for i, line in enumerate(lines):
@@ -768,7 +700,6 @@ def resolve_dailymotion(embed_url: str, target_height: int = 720) -> dict:
         return {}
 
     referer = "https://geo.dailymotion.com/"
-    from urllib.parse import urljoin
     code_m, raw_m, _ = _get(master, referer=referer)
     if code_m != 200 or not raw_m:
         return {}
@@ -918,7 +849,6 @@ def resolve_embed_hls(embed_url: str) -> dict:
     text = raw
     if "eval(function(p,a,c,k,e,d" in raw:
         try:
-            from handlers.dl.retrotube.packer import _PACKER_RE, _unpack_eval
             m = _PACKER_RE.search(raw)
             if m:
                 text = _unpack_eval(m.group(1), int(m.group(2)), int(m.group(3)),
@@ -949,7 +879,6 @@ def resolve_embed_hls(embed_url: str) -> dict:
 
 
 def _hls_track(manifest: str, base_url: str) -> tuple[str, list[str]]:
-    from urllib.parse import urljoin
 
     init = ""
     segs = []
@@ -968,7 +897,6 @@ def _hls_track(manifest: str, base_url: str) -> tuple[str, list[str]]:
 
 
 def _media_playlist(m3u8_url: str, referer: str = "", timeout: float | None = None) -> tuple[dict, int, int]:
-    from urllib.parse import urljoin
 
     code, raw, final = _get(m3u8_url, referer=referer, timeout=timeout)
     if code != 200 or not raw:
@@ -1114,7 +1042,6 @@ def resolve_okru(embed_url: str) -> dict:
 
 
 def okru_segments(variant: dict, hls_master: str) -> dict:
-    from urllib.parse import urljoin
 
     path = (variant or {}).get("hls_path") or ""
     if not path or not hls_master:

@@ -38,7 +38,7 @@ def _get_target_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
 async def premium_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     user = update.effective_user
-    if not msg or not user or user.id not in OWNER_ID:
+    if not msg or not user or int(user.id) not in OWNER_ID:
         return
 
     if not context.args:
@@ -68,7 +68,7 @@ async def premium_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         if cmd == "add":
-            if uid in OWNER_ID:
+            if int(uid) in OWNER_ID:
                 return await reply_in_topic(
                     msg,
                     "<b>User ini owner.</b>\n"
@@ -86,7 +86,7 @@ async def premium_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 disable_web_page_preview=True,
             )
 
-        if uid in OWNER_ID:
+        if int(uid) in OWNER_ID:
             return await reply_in_topic(
                 msg,
                 "<b>Cannot remove owner premium.</b>\n"
@@ -97,7 +97,7 @@ async def premium_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         premium.remove(uid)
-        caca_db.remove_mode(uid)
+        await caca_db.remove_mode(uid)
         await caca_memory.clear(uid)
         await caca_memory.clear_last_message_id(uid)
         return await reply_in_topic(
@@ -120,7 +120,7 @@ async def premium_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             obj = await resolve_user_obj_for_display_by_id(update, context, int(uid))
             name = display_name(obj) or "Unknown User"
             line = f"• {mention_html(int(uid), name)} <code>{uid}</code>"
-            if uid in OWNER_ID:
+            if int(uid) in OWNER_ID:
                 owner_lines.append(f"{line} <b>[OWNER]</b>")
             else:
                 premium_lines.append(line)

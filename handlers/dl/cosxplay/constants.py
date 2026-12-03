@@ -6,5 +6,4 @@ UA = (
 )
 
 HTTP_TIMEOUT = 30
-COSXPLAY_HOSTS = ("cosxplay.com", "www.cosxplay.com")
 COSXPLAY_PROGRESS_INTERVAL = float(os.getenv("COSXPLAY_PROGRESS_INTERVAL", "2.5"))

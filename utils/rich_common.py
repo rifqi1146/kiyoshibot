@@ -2,9 +2,11 @@ import json
 import os
 import aiohttp
 
+
 def is_message_not_modified(error) -> bool:
     text = str(error or "").lower()
     return "not modified" in text
+
 
 async def post_rich_multipart(bot, payload: dict, attach: list[tuple[str, str]]):
     if not attach:
@@ -38,7 +40,7 @@ async def post_rich_multipart(bot, payload: dict, attach: list[tuple[str, str]])
         for fh in handles:
             try:
                 fh.close()
-            except Exception:
+            except OSError:
                 pass
     if not data.get("ok"):
         raise RuntimeError(data.get("description") or "sendRichMessage failed")

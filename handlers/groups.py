@@ -76,7 +76,7 @@ async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     user = update.effective_user
     bot = context.bot
-    if not msg or not user or user.id not in OWNER_ID:
+    if not msg or not user or int(user.id) not in OWNER_ID:
         return
     group_ids = _unique_group_ids(_load_groups())
     if not group_ids:

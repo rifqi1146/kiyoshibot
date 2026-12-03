@@ -1,50 +1,72 @@
-import os
-import re
-import uuid
-import time
+import asyncio
 import html
 import logging
-import asyncio
+import os
+import re
+import time
+import uuid
+
+from database.download_db import is_premium_required, is_premium_user, load_auto_dl, save_auto_dl
+from database.nsfw_db import is_nsfw_allowed, nsfw_db_init
+from database.premium import init_premium_db
+from database.spoiler_db import is_spoiler_enabled
+from database.user_settings_db import get_user_settings
+from handlers.join import require_join_or_block
 from telegram import Update
 from telegram.ext import ContextTypes
-from handlers.join import require_join_or_block
 from utils.config import OWNER_ID
-from database.premium import init_premium_db
-from .constants import TMP_DIR,PREMIUM_ONLY_DOMAINS,PREMIUM_NO_NSFW_DOMAINS,AUTO_DOWNLOAD_DOMAINS
+from utils.menu_lock import guard_callback_owner, register_message_owner
+from utils.rich_msg import send_rich, send_rich_with_media
+
+from .adult_gate import ADULT_BLOCK_NOT_PREMIUM
+from .constants import AUTO_DOWNLOAD_DOMAINS, PREMIUM_NO_NSFW_DOMAINS, PREMIUM_ONLY_DOMAINS, TMP_DIR
+from .instagram import fetch_instagram_details, instagram_api_download, is_instagram_url
+from .keyboards import autodl_detect_keyboard, dl_keyboard, res_keyboard, tiktok_slideshow_keyboard
+from .nekopoi.main import is_nekopoi_url
+from .pinterest import fetch_pinterest_details, is_pinterest_url, pinterest_scrape_download
+from .probe import (
+    get_resolutions_detailed,
+    supports_anichin_resolution,
+    supports_cosxplay_resolution,
+    supports_darknessporn_resolution,
+    supports_drakorid_resolution,
+    supports_moviebox_resolution,
+    supports_nekopoi_resolution,
+    supports_resolution_picker,
+    supports_spankbang_resolution,
+    supports_thisvid_resolution,
+    supports_ytdlp_resolution,
+)
+from .reddit import fetch_reddit_details, is_reddit_url, reddit_scrape_download
+from .remux import prepare_download_result_for_send, video_meta
+from .service import _ensure_photo_size, download_non_tiktok, send_batch_downloaded_media, send_downloaded_media
 from .stages import stage
 from .state import DL_CACHE
-from database.download_db import load_auto_dl,save_auto_dl,is_premium_user,is_premium_required
-from database.spoiler_db import is_spoiler_enabled
-from database.nsfw_db import is_nsfw_allowed,nsfw_db_init
-from .utils import normalize_url,is_invalid_video,extract_all_urls,AdultContentNotAllowed,detect_media_type
-from .adult_gate import ADULT_BLOCK_NOT_PREMIUM,ADULT_BLOCK_NOT_NSFW
-from .keyboards import dl_keyboard,res_keyboard,autodl_detect_keyboard,tiktok_slideshow_keyboard
-from .probe import get_resolutions_detailed,supports_resolution_picker,supports_ytdlp_resolution,supports_nekopoi_resolution,supports_cosxplay_resolution,supports_darknessporn_resolution,supports_drakorid_resolution,supports_anichin_resolution,supports_moviebox_resolution,supports_spankbang_resolution,supports_thisvid_resolution
-from .nekopoi.main import is_nekopoi_url
 from .thisvid.main import is_thisvid_url
-from .cosxplay.main import is_cosxplay_url
-from .tiktok.main import is_tiktok,tiktok_download,fetch_tiktok_details
-from .instagram import is_instagram_url,fetch_instagram_details,instagram_api_download
-from .twitter import is_x_url,fetch_twitter_details,twitter_scrape_download
-from .reddit import is_reddit_url,fetch_reddit_details,reddit_scrape_download
-from .pinterest import is_pinterest_url,fetch_pinterest_details,pinterest_scrape_download
-from .threads import is_threads_url,fetch_threads_details,threads_scrape_download
-from .service import download_non_tiktok,send_downloaded_media,send_batch_downloaded_media,_ensure_photo_size
-from database.user_settings_db import get_user_settings
-from .remux import prepare_download_result_for_send,video_meta
-from .youtube.main import is_youtube_url, is_youtube_shorts_url, is_youtube_post_url
-from utils.menu_lock import guard_callback_owner, register_message_owner, message_id_from_send
-from utils.rich_msg import send_rich,send_rich_with_media
-log=logging.getLogger(__name__)
-os.makedirs(TMP_DIR,exist_ok=True)
+from .threads import fetch_threads_details, is_threads_url, threads_scrape_download
+from .tiktok.main import fetch_tiktok_details, is_tiktok, tiktok_download
+from .twitter import fetch_twitter_details, is_x_url, twitter_scrape_download
+from .utils import (
+    AdultContentNotAllowed,
+    detect_media_type,
+    extract_all_urls,
+    host_from_url as _host,
+    host_matches_domain as _host_match,
+    is_invalid_video,
+    normalize_url,
+    validate_public_http_url,
+)
+from .youtube.main import is_youtube_shorts_url, is_youtube_url
+
+log = logging.getLogger(__name__)
+os.makedirs(TMP_DIR, exist_ok=True)
 try:
     nsfw_db_init()
 except Exception as e:
-    log.warning("NSFW DB init from downloader router failed | err=%r",e)
-TIKTOK_LOCK=asyncio.Semaphore(6)
-YTDLP_SEM=asyncio.Semaphore(8)
-_MAX_FLOOD_RETRY=2
-
+    log.warning("NSFW DB init from downloader router failed | err=%r", e)
+TIKTOK_LOCK = asyncio.Semaphore(6)
+YTDLP_SEM = asyncio.Semaphore(8)
+_MAX_FLOOD_RETRY = 2
 _DL_GLOBAL_SEM = asyncio.Semaphore(int(os.getenv("DL_GLOBAL_CONCURRENCY", "6")))
 
 _DL_PER_USER = int(os.getenv("DL_PER_USER_CONCURRENCY", "2"))
@@ -98,42 +120,42 @@ def _check_and_consume_limit(user_id: int, count: int = 1) -> int:
     DL_LIMIT_CACHE[user_id] = history
     return 0
 
-from .utils import host_from_url as _host, host_matches_domain as _host_match
 
-def _premium_link_allowed(url:str,user_id:int,chat_id:int,chat_type:str)->tuple[bool, str]:
+def _premium_link_allowed(url: str, user_id: int, chat_id: int, chat_type: str) -> tuple[bool, str]:
     if is_premium_required(url, PREMIUM_NO_NSFW_DOMAINS):
         if not is_premium_user(user_id):
             return False, "not_premium"
         return True, ""
 
-    if not is_premium_required(url,PREMIUM_ONLY_DOMAINS):
+    if not is_premium_required(url, PREMIUM_ONLY_DOMAINS):
         return True, ""
-        
+
     if not is_premium_user(user_id):
         return False, "not_premium"
-        
+
     if chat_type == "private":
         return True, ""
-        
+
     try:
-        if is_nsfw_allowed(chat_id,chat_type):
+        if is_nsfw_allowed(chat_id, chat_type):
             return True, ""
     except Exception as e:
-        log.warning("NSFW check failed | chat_id=%r chat_type=%r err=%r",chat_id,chat_type,e)
-        
+        log.warning("NSFW check failed | chat_id=%r chat_type=%r err=%r", chat_id, chat_type, e)
+
     return False, "not_nsfw"
 
-def _premium_link_block_text(kind:str, reason:str, url:str="")->str:
+
+def _premium_link_block_text(kind: str, reason: str, url: str = "") -> str:
     if url and is_premium_required(url, PREMIUM_NO_NSFW_DOMAINS):
         return "<b>Premium Required</b>\n\nThis feature or link is restricted to <b>Premium Users</b> only."
 
-    head="🔞 <b>Premium-only website</b>\n\n"
-    if kind=="batch":
-        head="🔞 <b>One of these links is from a premium-only website</b>\n\n"
-        
+    head = "🔞 <b>Premium-only website</b>\n\n"
+    if kind == "batch":
+        head = "🔞 <b>One of these links is from a premium-only website</b>\n\n"
+
     if reason == "not_premium":
         return head + "This website is restricted to <b>Premium Users</b> only."
-        
+
     return (
         head
         + "<b>NSFW is disabled in this group!</b>\n\n"
@@ -142,9 +164,10 @@ def _premium_link_block_text(kind:str, reason:str, url:str="")->str:
         + "• <b>NSFW</b> is enabled in this group (<code>/nsfw enable</code>)."
     )
 
-def _adult_block_text(reason:str)->str:
-    head="🔞 <b>Adult content detected</b>\n\n"
-    if reason==ADULT_BLOCK_NOT_PREMIUM:
+
+def _adult_block_text(reason: str) -> str:
+    head = "🔞 <b>Adult content detected</b>\n\n"
+    if reason == ADULT_BLOCK_NOT_PREMIUM:
         return head + "This post is marked as <b>sensitive / adult</b> by the platform.\n\nDownloading it is restricted to <b>Premium Users</b> only."
     return (
         head
@@ -155,14 +178,16 @@ def _adult_block_text(reason:str)->str:
     )
 
 
-def is_supported_platform(url:str)->bool:
-    host=_host(url)
+def is_supported_platform(url: str) -> bool:
+    host = _host(url)
     if not host:
         return False
-    return any(_host_match(host,d) for d in AUTO_DOWNLOAD_DOMAINS)
+    return any(_host_match(host, d) for d in AUTO_DOWNLOAD_DOMAINS)
+
 
 _DETAILS_FLAG_RE = re.compile(r"^(?:[-\u2012\u2013\u2014\u2015\u2212]{2,}|[\u2013\u2014\u2015])details$", re.I)
 _DETAILS_SUFFIX_RE = re.compile(r"(?:[-\u2012\u2013\u2014\u2015\u2212]{2,}|[\u2013\u2014\u2015])details$", re.I)
+
 
 def _split_details_tokens(tokens: list[str]) -> tuple[bool, list[str]]:
     is_details = False
@@ -183,67 +208,72 @@ def _split_details_tokens(tokens: list[str]) -> tuple[bool, list[str]]:
         cleaned.append(t)
     return is_details, cleaned
 
-def _format_id_for_engine(engine:str|None,height:int,picked:dict)->str:
+
+def _format_id_for_engine(engine: str | None, height: int, picked: dict) -> str:
     return str(picked.get("format_id") or "")
 
-def _engine_for_picked(engine:str|None,picked:dict)->str|None:
+
+def _engine_for_picked(engine: str | None, picked: dict) -> str | None:
     if picked and picked.get("server"):
         return f"{engine or 'anichin'}_server"
     return engine
 
-def _pick_auto_resolution(res_map:dict[int,dict],preferred_height:int):
+
+def _pick_auto_resolution(res_map: dict[int, dict], preferred_height: int):
     try:
-        preferred_height=int(preferred_height or 0)
-    except (TypeError,ValueError):
-        preferred_height=0
-    if preferred_height<=0 or not res_map:
-        return None,None
-    candidates=[]
-    for h,item in res_map.items():
+        preferred_height = int(preferred_height or 0)
+    except (TypeError, ValueError):
+        preferred_height = 0
+    if preferred_height <= 0 or not res_map:
+        return None, None
+    candidates = []
+    for h, item in res_map.items():
         try:
-            height=int(h)
-        except (TypeError,ValueError):
+            height = int(h)
+        except (TypeError, ValueError):
             continue
-        candidates.append((height,item))
+        candidates.append((height, item))
     if not candidates:
-        return None,None
-    candidates.sort(key=lambda x:x[0],reverse=True)
-    for height,item in candidates:
-        if height==preferred_height:
-            return height,item
-    lower=[(height,item) for height,item in candidates if height<=preferred_height]
+        return None, None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    for height, item in candidates:
+        if height == preferred_height:
+            return height, item
+    lower = [(height, item) for height, item in candidates if height <= preferred_height]
     if lower:
-        lower.sort(key=lambda x:x[0],reverse=True)
+        lower.sort(key=lambda x: x[0], reverse=True)
         return lower[0]
     return candidates[0]
 
-def _platform_label(url:str)->str:
-    host=_host(url)
-    checks=(
-        (("tiktok.com","vt.tiktok.com","vm.tiktok.com","douyin.com"),"TikTok"),
-        (("instagram.com","instagr.am"),"Instagram"),
-        (("youtube.com","youtu.be","music.youtube.com"),"YouTube"),
-        (("facebook.com","fb.watch","m.facebook.com"),"Facebook"),
-        (("x.com","twitter.com","vxtwitter.com","fxtwitter.com"),"X"),
-        (("reddit.com","redd.it"),"Reddit"),
-        (("threads.net","threads.com"),"Threads"),
-        (("pinterest.com","pin.it"),"Pinterest"),
-        (("pawchive.pw",),"Pawchive"),
-        (("cosxplay.com",),"CosXplay"),
-        (("nekopoi.care","nekopoi.best"),"Nekopoi"),
-        (("punishworld.com",),"PunishWorld"),
-        (("simontok.study",),"Simontok"),
-        (("bunkr.*","bunkrr.*"),"Bunkr"),
-        (("darknessporn.com",),"DarknessPorn"),
-        (("femdomvc.com",),"FemdomVC"),
-        (("asiangirl.porn",),"AsianGirlPorn"),
-        (("bdsmlust.com",),"BDSMLust"),
-        (("heavy-r.com",),"HeavyR"),
-        (("cosplaytele.com",),"Cosplaytele"),
-        (("drakorid.co",),"Drakor.id"),
-        (("officialmoviebox.com","moviebox.ph","moviebox.co"),"MovieBox"),
-        (("spankbang.com","spankbang.party"),"SpankBang"),
-        (("thisvid.com",),"ThisVid"),
+
+def _platform_label(url: str) -> str:
+    host = _host(url)
+    checks = (
+        (("tiktok.com", "vt.tiktok.com", "vm.tiktok.com", "douyin.com"), "TikTok"),
+        (("instagram.com", "instagr.am"), "Instagram"),
+        (("youtube.com", "youtu.be", "music.youtube.com"), "YouTube"),
+        (("facebook.com", "fb.watch", "m.facebook.com"), "Facebook"),
+        (("x.com", "twitter.com", "vxtwitter.com", "fxtwitter.com"), "X"),
+        (("reddit.com", "redd.it"), "Reddit"),
+        (("threads.net", "threads.com"), "Threads"),
+        (("pinterest.com", "pin.it"), "Pinterest"),
+        (("pawchive.pw",), "Pawchive"),
+        (("cosxplay.com",), "CosXplay"),
+        (("nekopoi.care", "nekopoi.best"), "Nekopoi"),
+        (("punishworld.com",), "PunishWorld"),
+        (("simontok.study",), "Simontok"),
+        (("bunkr.*", "bunkrr.*"), "Bunkr"),
+        (("darknessporn.com",), "DarknessPorn"),
+        (("femdomvc.com",), "FemdomVC"),
+        (("asiangirl.porn",), "AsianGirlPorn"),
+        (("bdsmlust.com",), "BDSMLust"),
+        (("heavy-r.com",), "HeavyR"),
+        (("cosplaytele.com",), "Cosplaytele"),
+        (("drakorid.co",), "Drakor.id"),
+        (("anichin.moe",), "Anichin"),
+        (("officialmoviebox.com", "moviebox.ph", "moviebox.co"), "MovieBox"),
+        (("spankbang.com", "spankbang.party"), "SpankBang"),
+        (("thisvid.com",), "ThisVid"),
         ((
             "bokepcrot.*",
             "lendirqu.*",
@@ -256,323 +286,287 @@ def _platform_label(url:str)->str:
             "lordbokep.com", "bokepnoz.co", "bokepbrut.co", "bokepcluk.com",
             "bokepjret.net", "bokeplik.com", "bokeplot.com", "bokepmun.com",
             "bokeprit.in", "bokepsut.in", "bokeptod.pro", "bokepud.in", "growbokep.co",
-            "videobokep.vip", "bokepindonesia.me", "viralbocil.lol"
+            "videobokep.vip", "bokepindonesia.me", "viralbocil.lol",
         ), "RetroTube"),
     )
-    for domains,label in checks:
-        if any(_host_match(host,d) for d in domains):
+    for domains, label in checks:
+        if any(_host_match(host, d) for d in domains):
             return label
     return "Media"
 
-def _metadata_status(url:str)->str:
+
+def _metadata_status(url: str) -> str:
     lbl = _platform_label(url)
     if lbl == "RetroTube":
         return "<b>Scraping website...</b>"
     return f"<b>Scraping {lbl} metadata...</b>"
-    
-async def _safe_delete_message(bot,chat_id,message_id,label:str="message"):
+
+
+async def _safe_delete_message(bot, chat_id, message_id, label: str = "message"):
     if not message_id:
         return
     try:
-        await bot.delete_message(chat_id,message_id)
-        log.debug("Deleted %s | chat_id=%s message_id=%s",label,chat_id,message_id)
+        await bot.delete_message(chat_id, message_id)
+        log.debug("Deleted %s | chat_id=%s message_id=%s", label, chat_id, message_id)
     except Exception as e:
-        log.debug("Failed to delete %s | chat_id=%s message_id=%s err=%r",label,chat_id,message_id,e)
+        log.debug("Failed to delete %s | chat_id=%s message_id=%s err=%r", label, chat_id, message_id, e)
 
-async def _safe_edit_error(bot,chat_id,message_id,text:str):
+
+async def _safe_edit_error(bot, chat_id, message_id, text: str):
     if not message_id:
         try:
             await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
-        except Exception: pass
+        except Exception:
+            pass
         return
     try:
-        await bot.edit_message_text(chat_id=chat_id,message_id=message_id,text=text,parse_mode="HTML")
+        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, parse_mode="HTML")
     except Exception as e:
-        log.warning("Failed to edit downloader error status | chat_id=%s message_id=%s err=%r",chat_id,message_id,e)
+        log.warning("Failed to edit downloader error status | chat_id=%s message_id=%s err=%r", chat_id, message_id, e)
 
-async def _remove_file(path:str|None,label:str):
+
+async def _remove_file(path: str | None, label: str):
     if not path:
         return
     try:
         if os.path.exists(path):
             os.remove(path)
-            log.info("Deleted %s temp file | file=%s",label,os.path.basename(path))
+            log.info("Deleted %s temp file | file=%s", label, os.path.basename(path))
     except Exception as e:
-        log.warning("Failed to delete %s temp file | path=%s err=%r",label,path,e)
+        log.warning("Failed to delete %s temp file | path=%s err=%r", label, path, e)
+
 
 async def _cleanup_download_result(result):
     try:
-        if isinstance(result,dict):
-            items=result.get("items")
-            if isinstance(items,list):
+        if isinstance(result, dict):
+            items = result.get("items")
+            if isinstance(items, list):
                 for item in items or []:
-                    if isinstance(item,dict):
-                        await _remove_file(item.get("path"),"failed download item")
-                        await _remove_file(item.get("thumb"),"failed download thumb")
-            await _remove_file(result.get("path"),"failed download")
-            await _remove_file(result.get("thumb"),"failed download thumb")
-        elif isinstance(result,str):
-            await _remove_file(result,"failed download")
+                    if isinstance(item, dict):
+                        await _remove_file(item.get("path"), "failed download item")
+                        await _remove_file(item.get("thumb"), "failed download thumb")
+            await _remove_file(result.get("path"), "failed download")
+            await _remove_file(result.get("thumb"), "failed download thumb")
+        elif isinstance(result, str):
+            await _remove_file(result, "failed download")
     except Exception as e:
-        log.warning("Failed to cleanup download result | err=%r",e)
+        log.warning("Failed to cleanup download result | err=%r", e)
 
-async def _start_dl_task(context,message,data,fmt_key,format_id=None,has_audio=False,label=None,engine:str|None=None,status_ready:bool=False,known_size:int=0):
+
+async def _start_dl_task(context, message, data, fmt_key, format_id=None, has_audio=False, label=None, engine: str | None = None, status_ready: bool = False, known_size: int = 0):
     since_msg = time.time() - float(data.get("msg_date") or data.get("ts") or time.time())
     log.info(
         "Start download task | url=%s fmt_key=%s format_id=%s has_audio=%s engine=%s label=%s status_ready=%s since_msg=%.2fs",
-        data.get("url"),fmt_key,format_id,has_audio,engine,label,status_ready,since_msg,
+        data.get("url"), fmt_key, format_id, has_audio, engine, label, status_ready, since_msg,
     )
     if not status_ready and message:
-        await message.edit_text(_metadata_status(data["url"]),parse_mode="HTML")
-        status_ready=True
-        
+        await message.edit_text(_metadata_status(data["url"]), parse_mode="HTML")
+        status_ready = True
+
     chat_id = data.get("chat_id")
     status_msg_id = message.message_id if message else None
 
     async def _spawn():
         uid = data.get("user")
+        worker_kwargs = {
+            "app": context.application,
+            "chat_id": chat_id,
+            "reply_to": data.get("reply_to"),
+            "raw_url": data["url"],
+            "fmt_key": fmt_key,
+            "status_msg_id": status_msg_id,
+            "format_id": format_id,
+            "has_audio": has_audio,
+            "engine": engine,
+            "message_thread_id": data.get("message_thread_id", getattr(message, "message_thread_id", None) if message else None),
+            "metadata_ready": status_ready,
+            "user_id": uid,
+            "known_size": known_size,
+            "chat_type": data.get("chat_type", "private"),
+            "msg_date": float(data.get("msg_date") or 0.0),
+        }
         async with _DL_GLOBAL_SEM:
             sem = _get_user_sem(int(uid)) if uid else None
             if sem is not None:
                 async with sem:
-                    await _dl_worker(
-                        app=context.application,
-                        chat_id=chat_id,
-                        reply_to=data.get("reply_to"),
-                        raw_url=data["url"],
-                        fmt_key=fmt_key,
-                        status_msg_id=status_msg_id,
-                        format_id=format_id,
-                        has_audio=has_audio,
-                        engine=engine,
-                        message_thread_id=data.get("message_thread_id", getattr(message, "message_thread_id", None) if message else None),
-                        metadata_ready=status_ready,
-                        user_id=data.get("user"),
-                        known_size=known_size,
-                        chat_type=data.get("chat_type", "private"),
-                        msg_date=float(data.get("msg_date") or 0.0),
-                    )
+                    await _dl_worker(**worker_kwargs)
             else:
-                await _dl_worker(
-                    app=context.application,
-                    chat_id=chat_id,
-                    reply_to=data.get("reply_to"),
-                    raw_url=data["url"],
-                    fmt_key=fmt_key,
-                    status_msg_id=status_msg_id,
-                    format_id=format_id,
-                    has_audio=has_audio,
-                    engine=engine,
-                    message_thread_id=data.get("message_thread_id", getattr(message, "message_thread_id", None) if message else None),
-                    metadata_ready=status_ready,
-                    user_id=data.get("user"),
-                    known_size=known_size,
-                    chat_type=data.get("chat_type", "private"),
-                    msg_date=float(data.get("msg_date") or 0.0),
-                )
+                await _dl_worker(**worker_kwargs)
 
     context.application.create_task(_spawn())
 
-async def _show_resolution_picker(context,message,dl_id:str,data:dict,engine:str|None=None,status_ready:bool=False):
+
+async def _show_resolution_picker(context, message, dl_id: str, data: dict, engine: str | None = None, status_ready: bool = False):
     if dl_id not in DL_CACHE:
-        DL_CACHE[dl_id]=dict(data)
-    url=data.get("url")
-    t0=time.monotonic()
+        DL_CACHE[dl_id] = dict(data)
+    url = data.get("url")
+    t0 = time.monotonic()
     log.info(
         "Resolution picker start | url=%s engine=%s dl_id=%s",
-        url,engine or "(auto)",dl_id,
+        url, engine or "(auto)", dl_id,
     )
-    res_list,reason=await get_resolutions_detailed(url,engine=engine)
-    elapsed=time.monotonic()-t0
+    res_list, reason = await get_resolutions_detailed(url, engine=engine)
+    elapsed = time.monotonic() - t0
     if not res_list:
-        DL_CACHE.pop(dl_id,None)
+        DL_CACHE.pop(dl_id, None)
         log.warning(
             "Resolution picker empty | url=%s engine=%s elapsed=%.2fs reason=%s",
-            url,engine or "(auto)",elapsed,reason or "(no reason returned)",
+            url, engine or "(auto)", elapsed, reason or "(no reason returned)",
         )
         if reason:
-            text=f"Unable to get resolutions.\n\n<code>{html.escape(str(reason))}</code>"
+            text = f"Unable to get resolutions.\n\n<code>{html.escape(str(reason))}</code>"
         else:
-            text="No valid resolutions available."
+            text = "No valid resolutions available."
         if message:
-            return await message.edit_text(text,parse_mode="HTML")
+            return await message.edit_text(text, parse_mode="HTML")
         return await context.bot.send_message(chat_id=data["chat_id"], text=text, parse_mode="HTML", reply_to_message_id=data["reply_to"])
 
     log.info(
         "Resolution picker ready | url=%s engine=%s elapsed=%.2fs variants=%s",
-        url,engine or "(auto)",elapsed,
+        url, engine or "(auto)", elapsed,
         [r.get("format_id") or r.get("height") for r in res_list],
     )
 
-    res_map={}
+    res_map = {}
     for r in res_list:
-        h=int(r.get("height") or 0)
-        fid=str(r.get("format_id") or "")
+        h = int(r.get("height") or 0)
+        fid = str(r.get("format_id") or "")
         if h and fid:
-            res_map[h]={
-                "format_id":fid,
-                "has_audio":bool(r.get("has_audio")),
-                "filesize":int(r.get("filesize") or 0),
-                "total_size":int(r.get("total_size") or 0),
-                "server":r.get("server") or "",
+            res_map[h] = {
+                "format_id": fid,
+                "has_audio": bool(r.get("has_audio")),
+                "filesize": int(r.get("filesize") or 0),
+                "total_size": int(r.get("total_size") or 0),
+                "server": r.get("server") or "",
             }
-    
-    settings=get_user_settings(data["user"])
+
+    settings = get_user_settings(data["user"])
     preferred_height = int(settings.get("youtube_resolution") or 0)
-    
+
     silent_mode = bool(settings.get("silent_download", 0))
 
     if preferred_height > 720 and not is_premium_user(data["user"]):
         preferred_height = 720
 
-    if preferred_height>0:
-        picked_height,picked=_pick_auto_resolution(res_map,preferred_height)
+    if preferred_height > 0:
+        picked_height, picked = _pick_auto_resolution(res_map, preferred_height)
         if picked_height and picked:
-            DL_CACHE.pop(dl_id,None)
+            DL_CACHE.pop(dl_id, None)
             return await _start_dl_task(
                 context=context,
                 message=message,
                 data=data,
                 fmt_key="video",
-                format_id=_format_id_for_engine(engine,picked_height,picked),
+                format_id=_format_id_for_engine(engine, picked_height, picked),
                 has_audio=bool(picked.get("has_audio")),
                 label=f"{picked_height}p",
-                engine=_engine_for_picked(engine,picked),
+                engine=_engine_for_picked(engine, picked),
                 status_ready=status_ready,
                 known_size=int(picked.get("total_size") or 0),
             )
-            
-    DL_CACHE[dl_id]["res_map"]=res_map
+
+    DL_CACHE[dl_id]["res_map"] = res_map
     if engine:
-        DL_CACHE[dl_id]["engine"]=engine
-    DL_CACHE[dl_id]["silent_picker"]=silent_mode
-        
+        DL_CACHE[dl_id]["engine"] = engine
+    DL_CACHE[dl_id]["silent_picker"] = silent_mode
+
     if message:
         register_message_owner(data["chat_id"], message.message_id, data["user"])
-        return await message.edit_text("<b>Select resolution</b>",reply_markup=res_keyboard(dl_id,res_list),parse_mode="HTML")
-    else:
-        sent = await context.bot.send_message(chat_id=data["chat_id"], text="<b>Select resolution</b>",reply_markup=res_keyboard(dl_id,res_list),parse_mode="HTML", reply_to_message_id=data["reply_to"])
-        register_message_owner(data["chat_id"], sent.message_id, data["user"])
-        return sent
+        return await message.edit_text("<b>Select resolution</b>", reply_markup=res_keyboard(dl_id, res_list), parse_mode="HTML")
+    sent = await context.bot.send_message(chat_id=data["chat_id"], text="<b>Select resolution</b>", reply_markup=res_keyboard(dl_id, res_list), parse_mode="HTML", reply_to_message_id=data["reply_to"])
+    register_message_owner(data["chat_id"], sent.message_id, data["user"])
+    return sent
 
-
-async def _process_choice(context,message,dl_id:str,data:dict,choice:str,user_id:int,status_ready:bool=False):
-    url=data["url"]
+async def _process_choice(context, message, dl_id: str, data: dict, choice: str, user_id: int, status_ready: bool = False):
+    url = data["url"]
     if dl_id not in DL_CACHE:
         log.warning("DL_CACHE miss in _process_choice, re-seeding | dl_id=%s", dl_id)
-        DL_CACHE[dl_id]=dict(data)
+        DL_CACHE[dl_id] = dict(data)
     if is_youtube_shorts_url(url):
         log.info("YouTube Shorts detected: skipping resolution picker, downloading best quality | url=%s", url)
     if is_thisvid_url(url):
         choice = "video"
     since_msg = time.time() - float(data.get("msg_date") or data.get("ts") or time.time())
-    if choice=="video" and supports_resolution_picker(url):
-        DL_CACHE[dl_id]["fmt_key"]="video"
-        if supports_ytdlp_resolution(url):
-            if not status_ready and message:
-                await message.edit_text(_metadata_status(url),parse_mode="HTML")
-                status_ready=True
-            return await _show_resolution_picker(context,message,dl_id,data,engine="ytdlp",status_ready=status_ready)
-        if supports_nekopoi_resolution(url):
-            log.info(
-                "Resolution probe start | engine=nekopoi url=%s since_msg=%.2fs",
-                url, since_msg,
-            )
-            if not status_ready and message:
-                await message.edit_text(_metadata_status(url),parse_mode="HTML")
-                status_ready=True
-            return await _show_resolution_picker(context,message,dl_id,data,engine="nekopoi",status_ready=status_ready)
-        if supports_cosxplay_resolution(url):
-            if not status_ready and message:
-                await message.edit_text(_metadata_status(url),parse_mode="HTML")
-                status_ready=True
-            return await _show_resolution_picker(context,message,dl_id,data,engine="cosxplay",status_ready=status_ready)
-        if supports_darknessporn_resolution(url):
-            if not status_ready and message:
-                await message.edit_text(_metadata_status(url),parse_mode="HTML")
-                status_ready=True
-            return await _show_resolution_picker(context,message,dl_id,data,engine="darknessporn",status_ready=status_ready)
-        if supports_drakorid_resolution(url):
-            if not status_ready and message:
-                await message.edit_text(_metadata_status(url),parse_mode="HTML")
-                status_ready=True
-            return await _show_resolution_picker(context,message,dl_id,data,engine="drakorid",status_ready=status_ready)
-        if supports_anichin_resolution(url):
-            if not status_ready and message:
-                await message.edit_text(_metadata_status(url),parse_mode="HTML")
-                status_ready=True
-            return await _show_resolution_picker(context,message,dl_id,data,engine="anichin",status_ready=status_ready)
-        if supports_moviebox_resolution(url):
-            if not status_ready and message:
-                await message.edit_text(_metadata_status(url),parse_mode="HTML")
-                status_ready=True
-            return await _show_resolution_picker(context,message,dl_id,data,engine="moviebox",status_ready=status_ready)
-        if supports_spankbang_resolution(url):
-            if not status_ready and message:
-                await message.edit_text(_metadata_status(url),parse_mode="HTML")
-                status_ready=True
-            return await _show_resolution_picker(context,message,dl_id,data,engine="spankbang",status_ready=status_ready)
-        if supports_thisvid_resolution(url):
-            if not status_ready and message:
-                await message.edit_text(_metadata_status(url),parse_mode="HTML")
-                status_ready=True
-            return await _show_resolution_picker(context,message,dl_id,data,engine="thisvid",status_ready=status_ready)
-    DL_CACHE.pop(dl_id,None)
-    return await _start_dl_task(context=context,message=message,data=data,fmt_key=choice,format_id=None,has_audio=False,status_ready=status_ready)
+    if choice == "video" and supports_resolution_picker(url):
+        DL_CACHE[dl_id]["fmt_key"] = "video"
+        for check_fn, eng in (
+            (supports_ytdlp_resolution, "ytdlp"),
+            (supports_nekopoi_resolution, "nekopoi"),
+            (supports_cosxplay_resolution, "cosxplay"),
+            (supports_darknessporn_resolution, "darknessporn"),
+            (supports_drakorid_resolution, "drakorid"),
+            (supports_anichin_resolution, "anichin"),
+            (supports_moviebox_resolution, "moviebox"),
+            (supports_spankbang_resolution, "spankbang"),
+            (supports_thisvid_resolution, "thisvid"),
+        ):
+            if check_fn(url):
+                if eng == "nekopoi":
+                    log.info(
+                        "Resolution probe start | engine=nekopoi url=%s since_msg=%.2fs",
+                        url, since_msg,
+                    )
+                if not status_ready and message:
+                    await message.edit_text(_metadata_status(url), parse_mode="HTML")
+                    status_ready = True
+                return await _show_resolution_picker(context, message, dl_id, data, engine=eng, status_ready=status_ready)
+    return await _start_dl_task(context=context, message=message, data=data, fmt_key=choice, format_id=None, has_audio=False, status_ready=status_ready)
 
-async def _is_admin_or_owner(update:Update,context:ContextTypes.DEFAULT_TYPE)->bool:
-    user=update.effective_user
-    chat=update.effective_chat
-    if user and user.id in OWNER_ID:
+
+async def _is_admin_or_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    user = update.effective_user
+    chat = update.effective_chat
+    if user and int(user.id) in OWNER_ID:
         return True
-    if not user or not chat or chat.type not in ("group","supergroup"):
+    if not user or not chat or chat.type not in ("group", "supergroup"):
         return False
     try:
-        member=await context.bot.get_chat_member(chat.id,user.id)
-        return member.status in ("administrator","creator")
+        member = await context.bot.get_chat_member(chat.id, user.id)
+        return member.status in ("administrator", "creator")
     except Exception as e:
-        log.debug("Failed to check admin status | chat_id=%s user_id=%s err=%r",getattr(chat,"id",None),getattr(user,"id",None),e)
+        log.debug("Failed to check admin status | chat_id=%s user_id=%s err=%r", getattr(chat, "id", None), getattr(user, "id", None), e)
         return False
 
-async def autodl_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    chat=update.effective_chat
-    msg=update.message
+
+async def autodl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    msg = update.message
     if not chat or not msg or not msg.from_user:
         return
-    user_id=msg.from_user.id
-    if chat.type=="private":
+    user_id = msg.from_user.id
+    if chat.type == "private":
         return
-    if not await _is_admin_or_owner(update,context):
-        return await msg.reply_text("<b>You are not an admin.</b>",parse_mode="HTML")
-    groups=load_auto_dl()
-    arg=context.args[0].lower() if context.args else ""
-    if arg=="enable":
+    if not await _is_admin_or_owner(update, context):
+        return await msg.reply_text("<b>You are not an admin.</b>", parse_mode="HTML")
+    groups = load_auto_dl()
+    arg = context.args[0].lower() if context.args else ""
+    if arg == "enable":
         groups.add(chat.id)
         save_auto_dl(groups)
-        return await msg.reply_text("Auto-detect link <b>ENABLED</b> in this group.",parse_mode="HTML")
-    if arg=="disable":
+        return await msg.reply_text("Auto-detect link <b>ENABLED</b> in this group.", parse_mode="HTML")
+    if arg == "disable":
         groups.discard(chat.id)
         save_auto_dl(groups)
-        return await msg.reply_text("Auto-detect link <b>DISABLED</b> in this group.",parse_mode="HTML")
-    if arg=="status":
+        return await msg.reply_text("Auto-detect link <b>DISABLED</b> in this group.", parse_mode="HTML")
+    if arg == "status":
         if chat.id in groups:
-            return await msg.reply_text("Auto-detect Status: <b>ENABLED</b>",parse_mode="HTML")
-        return await msg.reply_text("Auto-detect Status: <b>DISABLED</b>",parse_mode="HTML")
-    if arg=="list":
-        if user_id not in OWNER_ID:
+            return await msg.reply_text("Auto-detect Status: <b>ENABLED</b>", parse_mode="HTML")
+        return await msg.reply_text("Auto-detect Status: <b>DISABLED</b>", parse_mode="HTML")
+    if arg == "list":
+        if int(user_id) not in OWNER_ID:
             return
         if not groups:
-            return await msg.reply_text("No groups with auto-detect enabled.",parse_mode="HTML")
-        lines=["<b>Groups with Auto-detect Enabled:</b>\n"]
+            return await msg.reply_text("No groups with auto-detect enabled.", parse_mode="HTML")
+        lines = ["<b>Groups with Auto-detect Enabled:</b>\n"]
         for gid in groups:
             try:
-                c=await context.bot.get_chat(gid)
-                title=html.escape(c.title or str(gid))
+                c = await context.bot.get_chat(gid)
+                title = html.escape(c.title or str(gid))
                 lines.append(f"• {title}")
             except Exception as e:
-                log.debug("Failed to get autodl group title | chat_id=%s err=%r",gid,e)
+                log.debug("Failed to get autodl group title | chat_id=%s err=%r", gid, e)
                 lines.append(f"• <code>{gid}</code>")
-        return await msg.reply_text("\n".join(lines),parse_mode="HTML")
+        return await msg.reply_text("\n".join(lines), parse_mode="HTML")
     return await msg.reply_text(
         "<b>Usage:</b>\n"
         "<code>/autodl enable</code>\n"
@@ -582,11 +576,12 @@ async def autodl_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
 
-async def auto_dl_detect(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    msg=update.message
+
+async def auto_dl_detect(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
     if not msg or not msg.text or not update.effective_user:
         return
-    chat=update.effective_chat
+    chat = update.effective_chat
     if not chat:
         return
     if msg.text.strip().startswith("/"):
@@ -611,42 +606,56 @@ async def auto_dl_detect(update:Update,context:ContextTypes.DEFAULT_TYPE):
         if len(batch_urls) > 1:
             return await msg.reply_text("Please provide a single link when using --details.")
         target_url = batch_urls[0] if batch_urls else any_urls[0]
+        try:
+            target_url = validate_public_http_url(target_url)
+        except ValueError as e:
+            return await msg.reply_text(f"<b>Invalid URL:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         if not _supports_details(target_url):
             return await msg.reply_text("The --details flag is supported for TikTok, Instagram, X, Reddit, Pinterest, and Threads links.")
         user_id = update.effective_user.id
         ok, reason = _premium_link_allowed(target_url, user_id, chat.id, chat.type)
         if not ok:
-            return await msg.reply_text(_premium_link_block_text("single", reason), parse_mode="HTML")
+            return await msg.reply_text(_premium_link_block_text("single", reason, url=target_url), parse_mode="HTML")
         wait_time = _check_and_consume_limit(user_id)
         if wait_time > 0:
             return await msg.reply_text(f"You are not a premium user. Please wait for a {wait_time}s cooldown.")
         return await _handle_details(context=context, msg=msg, url=target_url, user_id=user_id)
     if len(batch_urls) > 1:
-        settings=get_user_settings(update.effective_user.id)
-        if chat.type in ("group","supergroup"):
-            groups=load_auto_dl()
+        settings = get_user_settings(update.effective_user.id)
+        if chat.type in ("group", "supergroup"):
+            groups = load_auto_dl()
             if chat.id not in groups and not bool(settings.get("force_autodl")):
                 return
-        _silent = chat.type in ("group","supergroup")
-        if not await require_join_or_block(update,context,silent=_silent):
+        _silent = chat.type in ("group", "supergroup")
+        if not await require_join_or_block(update, context, silent=_silent):
             return
-        user_id=update.effective_user.id
+        user_id = update.effective_user.id
+        validated_batch = []
         for u in batch_urls:
-            ok,reason=_premium_link_allowed(u,user_id,chat.id,chat.type)
+            try:
+                validated_batch.append(validate_public_http_url(u))
+            except ValueError:
+                return
+        batch_urls = validated_batch
+        for u in batch_urls:
+            ok, reason = _premium_link_allowed(u, user_id, chat.id, chat.type)
             if not ok:
-                return await msg.reply_text(_premium_link_block_text("batch",reason),parse_mode="HTML")
-        wait_time=_check_and_consume_limit(user_id, count=len(batch_urls))
-        if wait_time>0:
+                return await msg.reply_text(_premium_link_block_text("batch", reason, url=u), parse_mode="HTML")
+        wait_time = _check_and_consume_limit(user_id, count=len(batch_urls))
+        if wait_time > 0:
             return await msg.reply_text(f"You are not a premium user. Please wait for a {wait_time}s cooldown.")
-        auto_choice=str(settings.get("autodl_format") or "ask").lower()
-        fmt_key="mp3" if auto_choice=="mp3" else "video"
-        silent_mode=bool(settings.get("silent_download")) and fmt_key=="video"
-        status_msg=None
+        auto_choice = str(settings.get("autodl_format") or "ask").lower()
+        fmt_key = "mp3" if auto_choice == "mp3" else "video"
+        silent_mode = bool(settings.get("silent_download")) and fmt_key == "video"
+        status_msg = None
         if not silent_mode:
-            status_msg=await msg.reply_text(f"📦 <b>Batch download</b>\n<code>0/{len(batch_urls)}</code> done",parse_mode="HTML")
+            status_msg = await msg.reply_text(f"📦 <b>Batch download</b>\n<code>0/{len(batch_urls)}</code> done", parse_mode="HTML")
         else:
-            try: await msg.set_reaction("😍")
-            except Exception: pass
+            try:
+                await msg.set_reaction("😍")
+            except Exception:
+                pass
+
         async def _spawn_batch():
             async with _DL_GLOBAL_SEM:
                 await _batch_dl_worker(
@@ -656,15 +665,18 @@ async def auto_dl_detect(update:Update,context:ContextTypes.DEFAULT_TYPE):
                     urls=batch_urls,
                     status_msg_id=status_msg.message_id if status_msg else None,
                     fmt_key=fmt_key,
-                    message_thread_id=getattr(msg,"message_thread_id",None),
+                    message_thread_id=getattr(msg, "message_thread_id", None),
                     user_id=user_id,
                     chat_type=chat.type,
                 )
         context.application.create_task(_spawn_batch())
         return
-
-    text = normalize_url(cleaned_text)
+    text = batch_urls[0] if len(batch_urls) == 1 else normalize_url(cleaned_text)
     if not is_supported_platform(text):
+        return
+    try:
+        text = validate_public_http_url(text)
+    except ValueError:
         return
 
     msg_date = msg.date.timestamp() if (msg and getattr(msg, "date", None)) else time.time()
@@ -675,51 +687,53 @@ async def auto_dl_detect(update:Update,context:ContextTypes.DEFAULT_TYPE):
         _platform_label(text), text, user_id, chat.id, delay,
     )
 
-    settings=get_user_settings(update.effective_user.id)
-    if chat.type in ("group","supergroup"):
-        groups=load_auto_dl()
+    settings = get_user_settings(update.effective_user.id)
+    if chat.type in ("group", "supergroup"):
+        groups = load_auto_dl()
         if chat.id not in groups and not bool(settings.get("force_autodl")):
             return
-    _silent = chat.type in ("group","supergroup")
-    if not await require_join_or_block(update,context,silent=_silent):
+    _silent = chat.type in ("group", "supergroup")
+    if not await require_join_or_block(update, context, silent=_silent):
         return
-        
-    ok,reason=_premium_link_allowed(text,user_id,chat.id,chat.type)
+
+    ok, reason = _premium_link_allowed(text, user_id, chat.id, chat.type)
     if not ok:
-        return await msg.reply_text(_premium_link_block_text("single",reason),parse_mode="HTML")
-        
+        return await msg.reply_text(_premium_link_block_text("single", reason, url=text), parse_mode="HTML")
     wait_time = _check_and_consume_limit(user_id)
     if wait_time > 0:
         return await msg.reply_text(f"You are not a premium user. Please wait for a {wait_time}s cooldown.")
 
-    dl_id=uuid.uuid4().hex[:8]
-    DL_CACHE[dl_id]={
-        "url":text,
-        "user":user_id,
-        "chat_id":chat.id,
-        "chat_type":chat.type,
-        "reply_to":msg.message_id,
-        "message_thread_id":getattr(msg,"message_thread_id",None),
-        "ts":time.time(),
-        "msg_date":msg_date,
+    dl_id = uuid.uuid4().hex[:8]
+    DL_CACHE[dl_id] = {
+        "url": text,
+        "user": user_id,
+        "chat_id": chat.id,
+        "chat_type": chat.type,
+        "reply_to": msg.message_id,
+        "message_thread_id": getattr(msg, "message_thread_id", None),
+        "ts": time.time(),
+        "msg_date": msg_date,
     }
-    
-    auto_choice=str(settings.get("autodl_format") or "ask").lower()
+
+    auto_choice = str(settings.get("autodl_format") or "ask").lower()
     if is_nekopoi_url(text) or is_thisvid_url(text):
         auto_choice = "video"
-    
-    silent_mode = bool(settings.get("silent_download")) and auto_choice == "video"
-    
-    if auto_choice in ("video","mp3"):
+
+    is_yt = is_youtube_url(text) and not is_youtube_shorts_url(text)
+    silent_mode = bool(settings.get("silent_download")) and auto_choice == "video" and not is_yt
+
+    if auto_choice in ("video", "mp3"):
         if silent_mode:
-            try: await msg.set_reaction("😍")
-            except Exception: pass
+            try:
+                await msg.set_reaction("😍")
+            except Exception:
+                pass
             status_msg = None
             status_ready = True
         else:
-            status_msg = await msg.reply_text(_metadata_status(text),parse_mode="HTML")
+            status_msg = await msg.reply_text(_metadata_status(text), parse_mode="HTML")
             status_ready = True
-            
+
         return await _process_choice(
             context=context,
             message=status_msg,
@@ -729,7 +743,7 @@ async def auto_dl_detect(update:Update,context:ContextTypes.DEFAULT_TYPE):
             user_id=user_id,
             status_ready=status_ready,
         )
-        
+
     sent = await msg.reply_text(
         "👀 <b>Link detected</b>\n\nDo you want me to download it?",
         reply_markup=autodl_detect_keyboard(dl_id),
@@ -738,28 +752,30 @@ async def auto_dl_detect(update:Update,context:ContextTypes.DEFAULT_TYPE):
     register_message_owner(msg.chat.id, sent.message_id, user_id)
 
 
-async def dlask_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query
+async def dlask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
     if not q or not q.data:
         return
-    _,dl_id,action=q.data.split(":",2)
-    data=DL_CACHE.get(dl_id)
+    _, dl_id, action = q.data.split(":", 2)
+    data = DL_CACHE.get(dl_id)
     if not await guard_callback_owner(q, session_data=data, alert_text="This request does not belong to you."):
         return
-    if not await require_join_or_block(update,context):
+    if not await require_join_or_block(update, context):
         return
     await q.answer()
+    if not q.message:
+        return
     if not data:
         return await q.edit_message_text("Request expired.")
-        
-    ok,reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
+
+    ok, reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
     if not ok:
         DL_CACHE.pop(dl_id, None)
-        return await q.edit_message_text(_premium_link_block_text("single", reason), parse_mode="HTML")
-        
-    if action=="close":
-        DL_CACHE.pop(dl_id,None)
-        return await _safe_delete_message(context.bot,q.message.chat.id,q.message.message_id,"download request menu")
+        return await q.edit_message_text(_premium_link_block_text("single", reason, url=data["url"]), parse_mode="HTML")
+
+    if action == "close":
+        DL_CACHE.pop(dl_id, None)
+        return await _safe_delete_message(context.bot, q.message.chat.id, q.message.message_id, "download request menu")
     register_message_owner(q.message.chat.id, q.message.message_id, data["user"])
     if is_nekopoi_url(data.get("url") or "") or is_thisvid_url(data.get("url") or ""):
         return await _process_choice(
@@ -771,29 +787,31 @@ async def dlask_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
             user_id=q.from_user.id,
             status_ready=True,
         )
-    await q.edit_message_text("📥 <b>Select format</b>",reply_markup=dl_keyboard(dl_id),parse_mode="HTML")
+    await q.edit_message_text("📥 <b>Select format</b>", reply_markup=dl_keyboard(dl_id), parse_mode="HTML")
 
-async def _show_tiktok_slideshow_picker(bot,chat_id,status_msg_id,data:dict,media:dict,message_thread_id=None):
-    dl_id=uuid.uuid4().hex[:8]
-    media["slideshow_choice_ready"]=True
-    DL_CACHE[dl_id]={
-        "url":data.get("url"),
-        "user":data.get("user"),
-        "chat_id":chat_id,
-        "reply_to":data.get("reply_to"),
-        "message_thread_id":message_thread_id or data.get("message_thread_id"),
-        "media":media,
-        "ts":time.time(),
+
+async def _show_tiktok_slideshow_picker(bot, chat_id, status_msg_id, data: dict, media: dict, message_thread_id=None):
+    dl_id = uuid.uuid4().hex[:8]
+    media["slideshow_choice_ready"] = True
+    DL_CACHE[dl_id] = {
+        "url": data.get("url"),
+        "user": data.get("user"),
+        "chat_id": chat_id,
+        "reply_to": data.get("reply_to"),
+        "message_thread_id": message_thread_id or data.get("message_thread_id"),
+        "media": media,
+        "ts": time.time(),
     }
-    has_audio=bool(media.get("music_url") or media.get("music_urls"))
-    text="<b>TikTok Slideshow Detected</b>\n\nChoose output format:"
-    
+    has_audio = bool(media.get("music_url") or media.get("music_urls"))
+    text = "<b>TikTok Slideshow Detected</b>\n\nChoose output format:"
+
     if not status_msg_id:
         try:
-            sent = await bot.send_message(chat_id=chat_id, text=text, reply_markup=tiktok_slideshow_keyboard(dl_id,has_audio=has_audio), parse_mode="HTML", reply_to_message_id=data.get("reply_to"))
+            sent = await bot.send_message(chat_id=chat_id, text=text, reply_markup=tiktok_slideshow_keyboard(dl_id, has_audio=has_audio), parse_mode="HTML", reply_to_message_id=data.get("reply_to"))
             register_message_owner(chat_id, sent.message_id, data.get("user"))
             return sent
-        except Exception: pass
+        except Exception:
+            pass
         return
 
     register_message_owner(chat_id, status_msg_id, data.get("user"))
@@ -801,10 +819,11 @@ async def _show_tiktok_slideshow_picker(bot,chat_id,status_msg_id,data:dict,medi
         chat_id=chat_id,
         message_id=status_msg_id,
         text=text,
-        reply_markup=tiktok_slideshow_keyboard(dl_id,has_audio=has_audio),
+        reply_markup=tiktok_slideshow_keyboard(dl_id, has_audio=has_audio),
         parse_mode="HTML",
     )
-    
+
+
 def _supports_details(url: str) -> bool:
     host = _host(url)
     if _host_match(host, "douyin.com") or _host_match(host, "v.douyin.com"):
@@ -840,7 +859,10 @@ async def _normalize_details_media_items(res: dict, has_spoiler: bool) -> list[d
         if kind not in ("photo", "video"):
             continue
         if kind == "photo":
-            await _ensure_photo_size(p)
+            p = await _ensure_photo_size(p)
+            it["path"] = p
+            if isinstance(res, dict) and res.get("path") and not res.get("items"):
+                res["path"] = p
         meta = dict(it.get("meta") or {})
         if kind == "video" and not (meta.get("width") and meta.get("height")):
             probed = await asyncio.to_thread(video_meta, p)
@@ -1053,44 +1075,44 @@ async def _handle_details(context: ContextTypes.DEFAULT_TYPE, msg, url: str, use
     finally:
         await _cleanup_download_result(res)
 
-async def _dl_worker(app,chat_id,reply_to,raw_url,fmt_key,status_msg_id,format_id:str|None=None,has_audio:bool=False,engine:str|None=None,message_thread_id:int|None=None,metadata_ready:bool=False,user_id:int|None=None,_flood_retry:int=0,known_size:int=0,chat_type:str="",msg_date:float=0.0):
+async def _dl_worker(app, chat_id, reply_to, raw_url, fmt_key, status_msg_id, format_id: str | None = None, has_audio: bool = False, engine: str | None = None, message_thread_id: int | None = None, metadata_ready: bool = False, user_id: int | None = None, _flood_retry: int = 0, known_size: int = 0, chat_type: str = "", msg_date: float = 0.0):
     if user_id is not None:
         if not chat_type:
             try:
-                chat_type=str((await app.get_chat(chat_id)).type or "")
+                chat_type = str((await app.bot.get_chat(chat_id)).type or "")
             except Exception as e:
-                log.debug("Failed to resolve chat type for premium gate | chat_id=%r err=%r",chat_id,e)
-                chat_type=""
-        _ok,_reason=_premium_link_allowed(raw_url,int(user_id),int(chat_id),chat_type)
+                log.debug("Failed to resolve chat type for premium gate | chat_id=%r err=%r", chat_id, e)
+                chat_type = ""
+        _ok, _reason = _premium_link_allowed(raw_url, int(user_id), int(chat_id), chat_type)
         if not _ok:
-            log.warning("Download worker blocked premium-only URL | url=%s user=%s chat=%s reason=%s",raw_url,user_id,chat_id,_reason)
+            log.warning("Download worker blocked premium-only URL | url=%s user=%s chat=%s reason=%s", raw_url, user_id, chat_id, _reason)
             if status_msg_id:
-                await _safe_edit_error(app.bot,chat_id,status_msg_id,_premium_link_block_text("single",_reason))
+                await _safe_edit_error(app.bot, chat_id, status_msg_id, _premium_link_block_text("single", _reason, url=raw_url))
             return
 
-    bot=app.bot
-    path=None
-    t_detect=time.monotonic()
+    bot = app.bot
+    path = None
+    t_detect = time.monotonic()
     try:
-        since_msg_str = f" since_msg={time.time()-msg_date:.2f}s" if msg_date > 0 else ""
+        since_msg_str = f" since_msg={time.time() - msg_date:.2f}s" if msg_date > 0 else ""
         log.info(
             "Download worker start | url=%s fmt_key=%s format_id=%s has_audio=%s engine=%s%s",
-            raw_url,fmt_key,format_id,has_audio,engine,since_msg_str,
+            raw_url, fmt_key, format_id, has_audio, engine, since_msg_str,
         )
-        is_tiktok_url=is_tiktok(raw_url)
-        stage("detection",t_detect,job=raw_url)
+        is_tiktok_url = is_tiktok(raw_url)
+        stage("detection", t_detect, job=raw_url)
         if is_tiktok_url:
             async with TIKTOK_LOCK:
-                t_tiktok=time.monotonic()
-                path=await tiktok_download(raw_url,bot,chat_id,status_msg_id,fmt_key,metadata_ready=metadata_ready)
-                stage("tiktok_download",t_tiktok,job=raw_url)
-                
-                if isinstance(path,dict) and path.get("choice_required")=="tiktok_slideshow":
-                    data={
-                        "url":raw_url,
-                        "user":user_id,
-                        "reply_to":reply_to,
-                        "message_thread_id":message_thread_id,
+                t_tiktok = time.monotonic()
+                path = await tiktok_download(raw_url, bot, chat_id, status_msg_id, fmt_key, metadata_ready=metadata_ready)
+                stage("tiktok_download", t_tiktok, job=raw_url)
+
+                if isinstance(path, dict) and path.get("choice_required") == "tiktok_slideshow":
+                    data = {
+                        "url": raw_url,
+                        "user": user_id,
+                        "reply_to": reply_to,
+                        "message_thread_id": message_thread_id,
                         "chat_id": chat_id,
                     }
                     
@@ -1099,16 +1121,18 @@ async def _dl_worker(app,chat_id,reply_to,raw_url,fmt_key,status_msg_id,format_i
                     
                     if auto_tt_format != "ask":
                         log.info(f"Auto-selecting TikTok Slideshow format ({auto_tt_format}) for user {user_id}")
-                        fmt_map={"images":"slideshow_images","video":"slideshow_video","audio":"mp3"}
+                        fmt_map = {"images": "slideshow_images", "video": "slideshow_video", "audio": "mp3"}
                         mapped_fmt = fmt_map.get(auto_tt_format, "slideshow_video")
-                        
+
                         if status_msg_id:
-                            try: await bot.edit_message_text(chat_id=chat_id, message_id=status_msg_id, text=_metadata_status(raw_url), parse_mode="HTML")
-                            except Exception: pass
-                            
-                        mock_context = type('MockContext', (object,), {'application': app})()
-                        mock_chat = type('MockChat', (object,), {'id': chat_id})()
-                        mock_msg = type('MockMessage', (object,), {'chat': mock_chat, 'message_id': status_msg_id})() if status_msg_id else None
+                            try:
+                                await bot.edit_message_text(chat_id=chat_id, message_id=status_msg_id, text=_metadata_status(raw_url), parse_mode="HTML")
+                            except Exception:
+                                pass
+
+                        mock_context = type("MockContext", (object,), {"application": app})()
+                        mock_chat = type("MockChat", (object,), {"id": chat_id})()
+                        mock_msg = type("MockMessage", (object,), {"chat": mock_chat, "message_id": status_msg_id})() if status_msg_id else None
                         
                         return await _start_dl_task(
                             context=mock_context,
@@ -1129,17 +1153,17 @@ async def _dl_worker(app,chat_id,reply_to,raw_url,fmt_key,status_msg_id,format_i
                     )
                     return
         
-                actual_path=path.get("path") if isinstance(path,dict) else path
-                result_kind=str((path or {}).get("kind") or "").lower() if isinstance(path,dict) else ""
-                should_validate_video=fmt_key!="mp3" and result_kind!="audio" and not (isinstance(path,dict) and path.get("validated"))
-        
-                if should_validate_video and actual_path and await asyncio.to_thread(is_invalid_video,actual_path):
-                    await _remove_file(actual_path,"invalid TikTok")
+                actual_path = path.get("path") if isinstance(path, dict) else path
+                result_kind = str((path or {}).get("kind") or "").lower() if isinstance(path, dict) else ""
+                should_validate_video = fmt_key != "mp3" and result_kind != "audio" and not (isinstance(path, dict) and path.get("validated"))
+
+                if should_validate_video and actual_path and await asyncio.to_thread(is_invalid_video, actual_path):
+                    await _remove_file(actual_path, "invalid TikTok")
                     raise RuntimeError("Static video")
         else:
             async with YTDLP_SEM:
-                t_dl=time.monotonic()
-                path=await download_non_tiktok(
+                t_dl = time.monotonic()
+                path = await download_non_tiktok(
                     raw_url=raw_url,
                     fmt_key=fmt_key,
                     bot=bot,
@@ -1154,18 +1178,18 @@ async def _dl_worker(app,chat_id,reply_to,raw_url,fmt_key,status_msg_id,format_i
                     chat_type=chat_type,
                     strict_adult=user_id is not None,
                 )
-                stage("download",t_dl,job=raw_url)
-        if isinstance(path,dict) and path.get("handled"):
-            log.info("Download already handled (no media to send) | url=%s",raw_url)
+                stage("download", t_dl, job=raw_url)
+        if isinstance(path, dict) and path.get("handled"):
+            log.info("Download already handled (no media to send) | url=%s", raw_url)
             if status_msg_id:
-                await _safe_delete_message(bot,chat_id,status_msg_id,"download status")
+                await _safe_delete_message(bot, chat_id, status_msg_id, "download status")
             return
-        prepare_started=time.monotonic()
-        adult_social = bool(isinstance(path,dict) and path.get("sensitive"))
-        path=await prepare_download_result_for_send(path,fmt_key=fmt_key)
-        stage("processing",prepare_started,job=raw_url)
-        log.info("Prepare media done | url=%s elapsed=%.2fs",raw_url,time.monotonic()-prepare_started)
-        upload_started=time.monotonic()
+        prepare_started = time.monotonic()
+        adult_social = bool(isinstance(path, dict) and path.get("sensitive"))
+        path = await prepare_download_result_for_send(path, fmt_key=fmt_key)
+        stage("processing", prepare_started, job=raw_url)
+        log.info("Prepare media done | url=%s elapsed=%.2fs", raw_url, time.monotonic() - prepare_started)
+        upload_started = time.monotonic()
         has_spoiler = False
         if chat_type != "private" and is_spoiler_enabled(chat_id, chat_type):
             if adult_social:
@@ -1187,27 +1211,27 @@ async def _dl_worker(app,chat_id,reply_to,raw_url,fmt_key,status_msg_id,format_i
             message_thread_id=message_thread_id,
             has_spoiler=has_spoiler,
         )
-        stage("upload",upload_started,job=raw_url)
-        stage("total",t_detect,job=raw_url)
+        stage("upload", upload_started, job=raw_url)
+        stage("total", t_detect, job=raw_url)
         if status_msg_id:
-            await _safe_delete_message(bot,chat_id,status_msg_id,"download status")
+            await _safe_delete_message(bot, chat_id, status_msg_id, "download status")
     except Exception as e:
-        err=str(e) or repr(e)
+        err = str(e) or repr(e)
         if isinstance(e, AdultContentNotAllowed):
-            reason=getattr(e,"reason","") or ""
+            reason = getattr(e, "reason", "") or ""
             log.info(
                 "Download worker blocked adult social media | url=%s user=%s chat=%s reason=%s",
-                raw_url,user_id,chat_id,reason,
+                raw_url, user_id, chat_id, reason,
             )
             await _cleanup_download_result(path)
             return await _safe_edit_error(
                 bot, chat_id, status_msg_id,
                 _adult_block_text(reason),
             )
-        if "Flood control exceeded" in err and "Retry in" in err and _flood_retry<_MAX_FLOOD_RETRY:
-            m=re.search(r"Retry in (\d+)",err)
-            wait_time=int(m.group(1)) if m else 5
-            log.warning("Download worker flood retry | chat_id=%s wait=%s retry=%s url=%s",chat_id,wait_time,_flood_retry+1,raw_url)
+        if "Flood control exceeded" in err and "Retry in" in err and _flood_retry < _MAX_FLOOD_RETRY:
+            m = re.search(r"Retry in (\d+)", err)
+            wait_time = int(m.group(1)) if m else 5
+            log.warning("Download worker flood retry | chat_id=%s wait=%s retry=%s url=%s", chat_id, wait_time, _flood_retry + 1, raw_url)
             await _cleanup_download_result(path)
             await asyncio.sleep(wait_time)
             return await _dl_worker(
@@ -1223,26 +1247,26 @@ async def _dl_worker(app,chat_id,reply_to,raw_url,fmt_key,status_msg_id,format_i
                 message_thread_id=message_thread_id,
                 metadata_ready=metadata_ready,
                 user_id=user_id,
-                _flood_retry=_flood_retry+1,
+                _flood_retry=_flood_retry + 1,
                 known_size=known_size,
                 chat_type=chat_type,
             )
-        log.warning("Download worker failed | chat_id=%s url=%s err=%r",chat_id,raw_url,e)
+        log.warning("Download worker failed | chat_id=%s url=%s err=%r", chat_id, raw_url, e)
         await _cleanup_download_result(path)
-        public_err=html.escape(err.strip())[:3500] or "Unknown downloader error"
+        public_err = html.escape(err.strip())[:3500] or "Unknown downloader error"
         await _safe_edit_error(bot, chat_id, status_msg_id, f"<b>Download failed</b>\n\n<code>{public_err}</code>")
 
 
-async def _download_one_for_batch(url:str,fmt_key:str,bot,chat_id,status_msg_id,message_thread_id=None,user_id:int|None=None,chat_type:str="private"):
+async def _download_one_for_batch(url: str, fmt_key: str, bot, chat_id, status_msg_id, message_thread_id=None, user_id: int | None = None, chat_type: str = "private"):
     if is_tiktok(url):
         async with TIKTOK_LOCK:
-            res=await tiktok_download(url,bot,chat_id,None,fmt_key,metadata_ready=True)
-            if isinstance(res,dict) and res.get("choice_required")=="tiktok_slideshow":
-                media=res.get("media") or {}
-                video_url=(media.get("video_url") or media.get("music_url") or "")
+            res = await tiktok_download(url, bot, chat_id, None, fmt_key, metadata_ready=True)
+            if isinstance(res, dict) and res.get("choice_required") == "tiktok_slideshow":
+                media = res.get("media") or {}
+                video_url = media.get("video_url") or media.get("music_url") or ""
                 if not video_url:
                     return None
-                res=await tiktok_download(url,bot,chat_id,None,"slideshow_video",metadata_ready=True)
+                res = await tiktok_download(url, bot, chat_id, None, "slideshow_video", metadata_ready=True)
             return res
     async with YTDLP_SEM:
         return await download_non_tiktok(
@@ -1262,32 +1286,32 @@ async def _download_one_for_batch(url:str,fmt_key:str,bot,chat_id,status_msg_id,
         )
 
 
-async def _batch_dl_worker(app,chat_id,reply_to,urls:list,status_msg_id,fmt_key:str="video",message_thread_id=None,user_id:int|None=None,chat_type:str="private"):
-    bot=app.bot
-    total=len(urls)
-    done={"n":0}
-    lock=asyncio.Lock()
-    sem=asyncio.Semaphore(5)
-    results=[None]*total
+async def _batch_dl_worker(app, chat_id, reply_to, urls: list, status_msg_id, fmt_key: str = "video", message_thread_id=None, user_id: int | None = None, chat_type: str = "private"):
+    bot = app.bot
+    total = len(urls)
+    done = {"n": 0}
+    lock = asyncio.Lock()
+    sem = asyncio.Semaphore(5)
+    results = [None] * total
 
-    async def _render(status_text:str):
+    async def _render(status_text: str):
         if not status_msg_id:
             return
         try:
-            await bot.edit_message_text(chat_id=chat_id,message_id=status_msg_id,text=status_text,parse_mode="HTML")
+            await bot.edit_message_text(chat_id=chat_id, message_id=status_msg_id, text=status_text, parse_mode="HTML")
         except Exception:
             pass
 
-    t0=time.monotonic()
-    log.info("Batch download start | chat_id=%s total=%s urls=%s",chat_id,total,urls)
+    t0 = time.monotonic()
+    log.info("Batch download start | chat_id=%s total=%s urls=%s", chat_id, total, urls)
     await _render(f"📦 <b>Batch download started</b>\n<code>{done['n']}/{total}</code> selesai...")
 
-    async def _task(idx:int,u:str):
+    async def _task(idx: int, u: str):
         async with sem:
             try:
-                res=await _download_one_for_batch(u,fmt_key,bot,chat_id,None,message_thread_id,user_id=user_id,chat_type=chat_type)
+                res = await _download_one_for_batch(u, fmt_key, bot, chat_id, None, message_thread_id, user_id=user_id, chat_type=chat_type)
                 if res:
-                    res=await prepare_download_result_for_send(res,fmt_key=fmt_key)
+                    res = await prepare_download_result_for_send(res, fmt_key=fmt_key)
                 if res:
                     res = res if isinstance(res, dict) else {"path": res}
                     res["has_spoiler"] = bool(
@@ -1296,18 +1320,18 @@ async def _batch_dl_worker(app,chat_id,reply_to,urls:list,status_msg_id,fmt_key:
                     )
                     if res["has_spoiler"]:
                         log.info("Spoiler applied | chat_id=%s scope=batch domain=%s", chat_id, _host(u))
-                results[idx]=res
+                results[idx] = res
             except Exception as e:
-                log.warning("Batch item failed | url=%s err=%r",u,e)
-                results[idx]=None
+                log.warning("Batch item failed | url=%s err=%r", u, e)
+                results[idx] = None
             finally:
                 async with lock:
-                    done["n"]+=1
+                    done["n"] += 1
                     await _render(f"📦 <b>Batch downloading...</b>\n<code>{done['n']}/{total}</code> selesai")
 
-    await asyncio.gather(*(_task(i,u) for i,u in enumerate(urls)))
-    ok=[r for r in results if r]
-    log.info("Batch download done | chat_id=%s ok=%s/%s elapsed=%.2fs",chat_id,len(ok),total,time.monotonic()-t0)
+    await asyncio.gather(*(_task(i, u) for i, u in enumerate(urls)))
+    ok = [r for r in results if r]
+    log.info("Batch download done | chat_id=%s ok=%s/%s elapsed=%.2fs", chat_id, len(ok), total, time.monotonic() - t0)
 
     if not ok:
         await _render("<b>Batch download failed</b>\n\n<code>All links failed to download.</code>")
@@ -1331,13 +1355,13 @@ async def _batch_dl_worker(app,chat_id,reply_to,urls:list,status_msg_id,fmt_key:
         )
     finally:
         if status_msg_id:
-            await _safe_delete_message(bot,chat_id,status_msg_id,"batch status")
+            await _safe_delete_message(bot, chat_id, status_msg_id, "batch status")
 
 
-async def dl_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    if not await require_join_or_block(update,context):
+async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_join_or_block(update, context):
         return
-    msg=update.message
+    msg = update.message
     if not msg or not update.effective_user:
         return
     if not context.args:
@@ -1356,11 +1380,15 @@ async def dl_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
         if len(all_batch_urls) > 1:
             return await msg.reply_text("Please provide a single link when using --details.")
         target_url = all_batch_urls[0] if all_batch_urls else cleaned_args[0]
+        try:
+            target_url = validate_public_http_url(target_url)
+        except ValueError as e:
+            return await msg.reply_text(f"<b>Invalid URL:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         if not _supports_details(target_url):
             return await msg.reply_text("The --details flag is supported for TikTok, Instagram, X, Reddit, Pinterest, and Threads links.")
         ok, reason = _premium_link_allowed(target_url, user_id, msg.chat.id, msg.chat.type)
         if not ok:
-            return await msg.reply_text(_premium_link_block_text("single", reason), parse_mode="HTML")
+            return await msg.reply_text(_premium_link_block_text("single", reason, url=target_url), parse_mode="HTML")
         wait_time = _check_and_consume_limit(user_id)
         if wait_time > 0:
             return await msg.reply_text(f"You are not a premium user. Please wait for a {wait_time}s cooldown.")
@@ -1368,10 +1396,17 @@ async def dl_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
 
     if len(all_batch_urls) > 1:
         chat = msg.chat
+        validated_batch = []
         for u in all_batch_urls:
-            ok,reason=_premium_link_allowed(u, user_id, chat.id, chat.type)
+            try:
+                validated_batch.append(validate_public_http_url(u))
+            except ValueError as e:
+                return await msg.reply_text(f"<b>Invalid URL:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        all_batch_urls = validated_batch
+        for u in all_batch_urls:
+            ok, reason = _premium_link_allowed(u, user_id, chat.id, chat.type)
             if not ok:
-                return await msg.reply_text(_premium_link_block_text("batch",reason), parse_mode="HTML")
+                return await msg.reply_text(_premium_link_block_text("batch", reason, url=u), parse_mode="HTML")
         wait_time = _check_and_consume_limit(user_id, count=len(all_batch_urls))
         if wait_time > 0:
             return await msg.reply_text(f"You are not a premium user. Please wait for a {wait_time}s cooldown.")
@@ -1403,12 +1438,16 @@ async def dl_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
         context.application.create_task(_spawn_batch())
         return
 
-    url = cleaned_args[0]
-    
-    ok,reason=_premium_link_allowed(url, user_id, msg.chat.id, msg.chat.type)
+    any_urls = extract_all_urls(" ".join(cleaned_args), limit=1)
+    url = all_batch_urls[0] if all_batch_urls else (any_urls[0] if any_urls else cleaned_args[0])
+    try:
+        url = validate_public_http_url(url)
+    except ValueError as e:
+        return await msg.reply_text(f"<b>Invalid URL:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
+    ok, reason = _premium_link_allowed(url, user_id, msg.chat.id, msg.chat.type)
     if not ok:
-        return await msg.reply_text(_premium_link_block_text("single",reason), parse_mode="HTML")
-        
+        return await msg.reply_text(_premium_link_block_text("single", reason, url=url), parse_mode="HTML")
     wait_time = _check_and_consume_limit(user_id)
     if wait_time > 0:
         return await msg.reply_text(f"You are not a premium user. Please wait for a {wait_time}s cooldown.")
@@ -1420,35 +1459,37 @@ async def dl_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
         _platform_label(url), url, user_id, msg.chat.id, delay,
     )
     
-    dl_id=uuid.uuid4().hex[:8]
-    DL_CACHE[dl_id]={
-        "url":url,
-        "user":user_id,
-        "chat_id":msg.chat.id,
-        "chat_type":msg.chat.type,
-        "reply_to":msg.message_id,
-        "message_thread_id":getattr(msg,"message_thread_id",None),
-        "ts":time.time(),
-        "msg_date":msg_date,
+    dl_id = uuid.uuid4().hex[:8]
+    DL_CACHE[dl_id] = {
+        "url": url,
+        "user": user_id,
+        "chat_id": msg.chat.id,
+        "chat_type": msg.chat.type,
+        "reply_to": msg.message_id,
+        "message_thread_id": getattr(msg, "message_thread_id", None),
+        "ts": time.time(),
+        "msg_date": msg_date,
     }
-    settings=get_user_settings(user_id)
-    auto_choice=str(settings.get("autodl_format") or "ask").lower()
+    settings = get_user_settings(user_id)
+    auto_choice = str(settings.get("autodl_format") or "ask").lower()
     if is_nekopoi_url(url) or is_thisvid_url(url):
         auto_choice = "video"
-    
+
     is_yt = is_youtube_url(url) and not is_youtube_shorts_url(url)
     silent_mode = bool(settings.get("silent_download")) and auto_choice == "video" and not is_yt
-    
-    if auto_choice in ("video","mp3"):
+
+    if auto_choice in ("video", "mp3"):
         if silent_mode:
-            try: await msg.set_reaction("😍")
-            except Exception: pass
+            try:
+                await msg.set_reaction("😍")
+            except Exception:
+                pass
             status_msg = None
             status_ready = True
         else:
-            status_msg = await msg.reply_text(_metadata_status(url),parse_mode="HTML")
+            status_msg = await msg.reply_text(_metadata_status(url), parse_mode="HTML")
             status_ready = True
-            
+
         return await _process_choice(
             context=context,
             message=status_msg,
@@ -1458,84 +1499,93 @@ async def dl_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
             user_id=user_id,
             status_ready=status_ready,
         )
-        
-    sent = await msg.reply_text("📥 <b>Select format</b>",reply_markup=dl_keyboard(dl_id),parse_mode="HTML")
+
+    sent = await msg.reply_text("📥 <b>Select format</b>", reply_markup=dl_keyboard(dl_id), parse_mode="HTML")
     register_message_owner(msg.chat.id, sent.message_id, user_id)
 
-async def dlengine_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query
+
+async def dlengine_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
     if not q or not q.data:
         return
-    _,dl_id,_engine=q.data.split(":",2)
-    data=DL_CACHE.get(dl_id)
+    _, dl_id, _engine = q.data.split(":", 2)
+    data = DL_CACHE.get(dl_id)
     if not await guard_callback_owner(q, session_data=data, alert_text="This request does not belong to you."):
         return
-    if not await require_join_or_block(update,context):
+    if not await require_join_or_block(update, context):
         return
     await q.answer()
+    if not q.message:
+        return
     if not data:
         return await q.edit_message_text("Request expired.")
-    
-    ok,reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
+
+    ok, reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
     if not ok:
         DL_CACHE.pop(dl_id, None)
-        return await q.edit_message_text(_premium_link_block_text("single", reason), parse_mode="HTML")
-        
-    data["engine"]="ytdlp"
-    log.info("Engine callback selected | url=%s engine=ytdlp",data.get("url"))
-    await q.edit_message_text("<b>Fetching video formats...</b>",parse_mode="HTML")
-    return await _show_resolution_picker(context,q.message,dl_id,data,engine="ytdlp")
+        return await q.edit_message_text(_premium_link_block_text("single", reason, url=data["url"]), parse_mode="HTML")
 
-async def dl_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query
+    data["engine"] = "ytdlp"
+    log.info("Engine callback selected | url=%s engine=ytdlp", data.get("url"))
+    await q.edit_message_text("<b>Fetching video formats...</b>", parse_mode="HTML")
+    return await _show_resolution_picker(context, q.message, dl_id, data, engine="ytdlp")
+
+
+async def dl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
     if not q or not q.data:
         return
-    _,dl_id,choice=q.data.split(":",2)
-    data=DL_CACHE.get(dl_id)
+    _, dl_id, choice = q.data.split(":", 2)
+    data = DL_CACHE.get(dl_id)
     if not await guard_callback_owner(q, session_data=data, alert_text="This request does not belong to you."):
         return
-    if not await require_join_or_block(update,context):
+    if not await require_join_or_block(update, context):
         return
     await q.answer()
+    if not q.message:
+        return
     if not data:
         return await q.edit_message_text("Data expired.")
-    
-    ok,reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
+
+    ok, reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
     if not ok:
         DL_CACHE.pop(dl_id, None)
-        return await q.edit_message_text(_premium_link_block_text("single", reason), parse_mode="HTML")
-        
-    if choice=="cancel":
-        DL_CACHE.pop(dl_id,None)
-        return await q.edit_message_text("Cancelled.")
-    return await _process_choice(context=context,message=q.message,dl_id=dl_id,data=data,choice=choice,user_id=q.from_user.id)
+        return await q.edit_message_text(_premium_link_block_text("single", reason, url=data["url"]), parse_mode="HTML")
 
-async def tiktok_slideshow_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query
+    if choice == "cancel":
+        DL_CACHE.pop(dl_id, None)
+        return await q.edit_message_text("Cancelled.")
+    return await _process_choice(context=context, message=q.message, dl_id=dl_id, data=data, choice=choice, user_id=q.from_user.id)
+
+
+async def tiktok_slideshow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
     if not q or not q.data:
         return
-    _,dl_id,choice=q.data.split(":",2)
-    data=DL_CACHE.get(dl_id)
+    _, dl_id, choice = q.data.split(":", 2)
+    data = DL_CACHE.get(dl_id)
     if not await guard_callback_owner(q, session_data=data, alert_text="This request does not belong to you."):
         return
-    if not await require_join_or_block(update,context):
+    if not await require_join_or_block(update, context):
         return
     await q.answer()
+    if not q.message:
+        return
     if not data:
         return await q.edit_message_text("Request expired.")
-    if choice=="cancel":
-        DL_CACHE.pop(dl_id,None)
+    if choice == "cancel":
+        DL_CACHE.pop(dl_id, None)
         return await q.edit_message_text("Cancelled.")
-    fmt_map={
-        "images":"slideshow_images",
-        "video":"slideshow_video",
-        "audio":"mp3",
+    fmt_map = {
+        "images": "slideshow_images",
+        "video": "slideshow_video",
+        "audio": "mp3",
     }
-    fmt_key=fmt_map.get(choice)
+    fmt_key = fmt_map.get(choice)
     if not fmt_key:
         return await q.edit_message_text("Invalid slideshow option.")
-    await q.edit_message_text(_metadata_status(data["url"]),parse_mode="HTML")
-    DL_CACHE.pop(dl_id,None)
+    await q.edit_message_text(_metadata_status(data["url"]), parse_mode="HTML")
+    DL_CACHE.pop(dl_id, None)
     return await _start_dl_task(
         context=context,
         message=q.message,
@@ -1545,66 +1595,71 @@ async def tiktok_slideshow_callback(update:Update,context:ContextTypes.DEFAULT_T
         has_audio=False,
         status_ready=True,
     )
-    
-async def dlres_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query
+
+
+async def dlres_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
     if not q or not q.data:
         return
-        
-    _,dl_id,height_raw=q.data.split(":",2)
-    data=DL_CACHE.get(dl_id)
-    
+
+    _, dl_id, height_raw = q.data.split(":", 2)
+    data = DL_CACHE.get(dl_id)
+
     if not await guard_callback_owner(q, session_data=data, alert_text="This request does not belong to you."):
         return
-    if not await require_join_or_block(update,context):
+    if not await require_join_or_block(update, context):
         return
-        
+    if not q.message:
+        await q.answer()
+        return
+
     if not data:
         await q.answer()
         return await q.edit_message_text("Request expired.")
-        
-    ok,reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
+
+    ok, reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
     if not ok:
+        await q.answer()
         DL_CACHE.pop(dl_id, None)
-        return await q.edit_message_text(_premium_link_block_text("single", reason), parse_mode="HTML")
-        
+        return await q.edit_message_text(_premium_link_block_text("single", reason, url=data["url"]), parse_mode="HTML")
+
     try:
-        height=int(height_raw)
-    except (TypeError,ValueError):
+        height = int(height_raw)
+    except (TypeError, ValueError):
         await q.answer()
         return await q.edit_message_text("Invalid resolution.")
-        
+
     if height > 720 and not is_premium_user(q.from_user.id):
         return await q.answer("You are not a premium user! Upgrade to download resolutions above 720p.", show_alert=True)
 
     await q.answer()
 
-    res_map=data.get("res_map") or {}
-    picked=res_map.get(height)
+    res_map = data.get("res_map") or {}
+    picked = res_map.get(height)
     if not picked:
         return await q.edit_message_text("Resolution is no longer available.")
-        
-    engine=data.get("engine")
-    silent_picker=bool(data.get("silent_picker"))
-    DL_CACHE.pop(dl_id,None)
-    
+
+    engine = data.get("engine")
+    silent_picker = bool(data.get("silent_picker"))
+    DL_CACHE.pop(dl_id, None)
+
     log.info(
         "Resolution callback selected | url=%s height=%s format_id=%s has_audio=%s engine=%s picked=%s since_msg=%.2fs",
-        data.get("url"),height,picked.get("format_id"),picked.get("has_audio"),engine,picked,
+        data.get("url"), height, picked.get("format_id"), picked.get("has_audio"), engine, picked,
         time.time() - float(data.get("msg_date") or data.get("ts") or time.time()),
     )
 
     if silent_picker:
-        await _safe_delete_message(context.bot,q.message.chat.id,q.message.message_id,"resolution picker")
+        await _safe_delete_message(context.bot, q.message.chat.id, q.message.message_id, "resolution picker")
         return await _start_dl_task(
             context=context,
             message=None,
             data=data,
             fmt_key="video",
-            format_id=_format_id_for_engine(engine,height,picked),
+            format_id=_format_id_for_engine(engine, height, picked),
             has_audio=bool(picked.get("has_audio")),
             label=f"{height}p",
-            engine=_engine_for_picked(engine,picked),
+            engine=_engine_for_picked(engine, picked),
             status_ready=True,
             known_size=int(picked.get("total_size") or 0),
         )
@@ -1614,14 +1669,15 @@ async def dlres_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
         message=q.message,
         data=data,
         fmt_key="video",
-        format_id=_format_id_for_engine(engine,height,picked),
+        format_id=_format_id_for_engine(engine, height, picked),
         has_audio=bool(picked.get("has_audio")),
         label=f"{height}p",
-        engine=_engine_for_picked(engine,picked),
+        engine=_engine_for_picked(engine, picked),
         known_size=int(picked.get("total_size") or 0),
     )
+
 
 try:
     init_premium_db()
 except Exception as e:
-    log.warning("Premium DB init from downloader router failed | err=%r",e)
+    log.warning("Premium DB init from downloader router failed | err=%r", e)

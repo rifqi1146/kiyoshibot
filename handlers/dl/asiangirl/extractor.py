@@ -17,7 +17,7 @@ from handlers.dl.progress import (
     edit_status,
     render_progress_text,
 )
-from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
+from handlers.dl.utils import FileSizeLimitExceeded, extract_mp3_ffmpeg_sync, sanitize_filename
 
 from .constants import (
     FFMPEG_TIMEOUT,
@@ -56,49 +56,49 @@ def _pick_stream_url(candidates: list[str]) -> str:
 
 
 def scrape_post(url: str) -> dict:
-    session = _new_session()
-    resp = session.get(url, timeout=HTTP_TIMEOUT)
+    with _new_session() as session:
+        resp = session.get(url, timeout=HTTP_TIMEOUT)
 
-    if resp.status_code == 404:
-        raise FileNotFoundError(f"Video not found (HTTP 404): {url}")
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code} saat mengakses AsianGirlPorn")
+        if resp.status_code == 404:
+            raise FileNotFoundError(f"Video not found (HTTP 404): {url}")
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code} saat mengakses AsianGirlPorn")
 
-    html_text = resp.text
-    soup = BeautifulSoup(html_text, "html.parser")
+        html_text = resp.text
+        soup = BeautifulSoup(html_text, "html.parser")
 
-    title = ""
-    h1 = soup.find("h1")
-    if h1:
-        title = h1.get_text(strip=True)
-    if not title and soup.title:
-        title = _TITLE_SUFFIX_RE.sub("", soup.title.get_text(strip=True))
-    title = sanitize_filename(title or "AsianGirlPorn Video", 100)
+        title = ""
+        h1 = soup.find("h1")
+        if h1:
+            title = h1.get_text(strip=True)
+        if not title and soup.title:
+            title = _TITLE_SUFFIX_RE.sub("", soup.title.get_text(strip=True))
+        title = sanitize_filename(title or "AsianGirlPorn Video", 100)
 
-    poster = ""
-    video_tag = soup.find("video")
-    if video_tag and video_tag.get("poster"):
-        poster = video_tag.get("poster").strip()
-    if not poster:
-        m = re.search(
-            r'<meta\s+property="og:image"\s+content="([^"]+)"', html_text, re.I
-        )
-        if m:
-            poster = m.group(1).strip()
+        poster = ""
+        video_tag = soup.find("video")
+        if video_tag and video_tag.get("poster"):
+            poster = video_tag.get("poster").strip()
+        if not poster:
+            m = re.search(
+                r'<meta\s+property="og:image"\s+content="([^"]+)"', html_text, re.I
+            )
+            if m:
+                poster = m.group(1).strip()
 
-    all_m3u8 = list(dict.fromkeys(_M3U8_RE.findall(html_text)))
-    stream_url = _pick_stream_url(all_m3u8)
-    if not stream_url:
-        raise RuntimeError(
-            "No HLS stream URL found on this AsianGirlPorn page. "
-            "Make sure the video is still active."
-        )
+        all_m3u8 = list(dict.fromkeys(_M3U8_RE.findall(html_text)))
+        stream_url = _pick_stream_url(all_m3u8)
+        if not stream_url:
+            raise RuntimeError(
+                "No HLS stream URL found on this AsianGirlPorn page. "
+                "Make sure the video is still active."
+            )
 
-    return {
-        "title": title,
-        "stream_url": stream_url,
-        "poster": poster,
-    }
+        return {
+            "title": title,
+            "stream_url": stream_url,
+            "poster": poster,
+        }
 
 
 def _resolve_segment_url(u: str, base: str) -> str:
@@ -292,21 +292,10 @@ def concat_segments(seg_files: list[str], out_path: str, work_dir: str) -> str:
 
 
 def extract_audio(src_path: str, out_path: str, title: str = "") -> str:
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-i", src_path,
-        "-vn", "-acodec", "libmp3lame", "-q:a", "2",
-        "-metadata", f"title={title or 'AsianGirl.Porn'}",
-        "-metadata", "artist=AsianGirl.Porn",
+    return extract_mp3_ffmpeg_sync(
+        src_path,
         out_path,
-    ]
-    try:
-        res = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=FFMPEG_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"ffmpeg audio extraction timeout setelah {FFMPEG_TIMEOUT}s") from e
-    if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
-        raise RuntimeError(f"ffmpeg audio extraction failed: {(res.stderr or '').strip()[-400:]}")
-    return out_path
+        timeout=FFMPEG_TIMEOUT,
+        metadata={"title": title or "AsianGirl.Porn", "artist": "AsianGirl.Porn"},
+        error_msg="ffmpeg audio extraction failed",
+    )

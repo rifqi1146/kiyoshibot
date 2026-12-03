@@ -1,4 +1,3 @@
-
 import time
 import logging
 from database.db import db_session

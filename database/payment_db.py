@@ -1,14 +1,16 @@
-
+import logging
 import os
 import sqlite3
 import time
+
+log = logging.getLogger(__name__)
 
 DB_PATH = "data/payments.sqlite3"
 
 
 def _db():
     os.makedirs("data", exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=30.0)
     con.execute("PRAGMA journal_mode=WAL;")
     con.execute("PRAGMA synchronous=NORMAL;")
     con.execute("PRAGMA busy_timeout=30000;")
@@ -176,5 +178,5 @@ def is_paid(short_id: str) -> bool:
 
 try:
     init_db()
-except Exception:
-    pass
+except Exception as e:
+    log.warning("payment_db init_db failed at import | err=%r", e)

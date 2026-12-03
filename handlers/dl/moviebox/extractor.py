@@ -2,11 +2,11 @@ import asyncio
 import logging
 import os
 import re
-import time
 from urllib.parse import parse_qs, urlparse
 
 from curl_cffi import requests as curl_requests
-from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
+from handlers.dl.aria2 import download_aria2
+from handlers.dl.constants import MAX_TG_SIZE
 from handlers.dl.progress import TransferStats
 from handlers.dl.utils import FileSizeLimitExceeded
 
@@ -14,16 +14,11 @@ from .constants import (
     API_BASE,
     BASE_URL,
     HTTP_TIMEOUT,
-    MOVIEBOX_ARIA2_CONNS,
     MOVIEBOX_PROGRESS_INTERVAL,
     UA,
 )
 
 log = logging.getLogger(__name__)
-
-_VARIANT_CACHE: dict[str, dict] = {}
-_CACHE_TTL = 300.0
-
 _session = None
 
 
@@ -307,7 +302,6 @@ async def download_video(
     label = f"MovieBox {target.get('label')}"
 
     try:
-        from handlers.dl.aria2 import download_aria2
         ok = await download_aria2(
             dl_url,
             out_path,
@@ -331,17 +325,20 @@ async def download_video(
         log.warning("MovieBox aria2c exception, fallback streaming | err=%r", e)
 
     def _get():
-        return curl_requests.get(
+        resp = curl_requests.get(
             dl_url,
             headers=headers,
             impersonate="chrome",
             stream=True,
             timeout=HTTP_TIMEOUT,
         )
+        if resp.status_code not in (200, 206):
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP {code} while downloading MovieBox video.")
+        return resp
 
     resp = await asyncio.to_thread(_get)
-    if resp.status_code not in (200, 206):
-        raise RuntimeError(f"HTTP {resp.status_code} while downloading MovieBox video.")
 
     try:
         total = int(resp.headers.get("Content-Length") or 0)
@@ -356,17 +353,17 @@ async def download_video(
     stats = TransferStats(total)
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 512):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                stats.sample(stats.downloaded + len(chunk))
-                if stats.downloaded > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
-        resp.close()
-
+        try:
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 512):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    stats.sample(stats.downloaded + len(chunk))
+                    if stats.downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            resp.close()
     if notify and status_msg_id:
         await stats.emit(
             bot=bot,

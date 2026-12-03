@@ -10,7 +10,7 @@ async def reply_del_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not msg.reply_to_message:
         return
 
-    if user.id not in OWNER_ID:
+    if not user or int(user.id) not in OWNER_ID:
         return
 
     if msg.text.strip().lower() != "del":

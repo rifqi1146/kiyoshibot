@@ -5,11 +5,13 @@ import logging
 from bs4 import BeautifulSoup
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+from utils.menu_lock import register_message_owner
+
 from .constants import MAID_URL
 from .http import _escape, fetch_html, fetch_image_bytes, safe_render_page
 from .pdf import send_pdf_task
 from .rich import build_maid_detail_rich, edit_manga_rich
-from .state import _move_message_lock, _set_message_lock, _udata_get, _udata_set, get_reply_target, set_reply_target
+from .state import _udata_get, _udata_set, get_reply_target
 
 log = logging.getLogger(__name__)
 
@@ -101,7 +103,7 @@ async def handle_maid_callback(query, context, data: str):
         if not rich_html:
             return await query.answer("❌ Failed to load page.")
         await edit_manga_rich(context.bot, query.message.chat_id, query.message.message_id, rich_html, plain_html, keyboard)
-        _set_message_lock(query.message.chat_id, query.message.message_id, query.from_user.id)
+        register_message_owner(query.message.chat_id, query.message.message_id, query.from_user.id)
 
     elif data.startswith("maidread_"):
         await query.answer("Opening chapter... ⏳")
@@ -209,4 +211,3 @@ async def handle_maid_callback(query, context, data: str):
             query.message.chat_id, query.message.message_thread_id, context,
             title, urls, MAID_URL, "maid", reply_to_message_id=reply_to,
         ))
-

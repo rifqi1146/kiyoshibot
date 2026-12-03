@@ -195,7 +195,7 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     msg = update.message
 
-    if not user or user.id not in OWNER_ID:
+    if not user or int(user.id) not in OWNER_ID:
         return
 
     if not msg:
@@ -243,6 +243,65 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def _edit_broadcast_status(message, text: str):
+    try:
+        return await message.edit_text(text, parse_mode="HTML")
+    except Exception:
+        try:
+            return await message.edit_caption(caption=text, parse_mode="HTML")
+        except Exception:
+            return None
+
+
+async def _deliver_broadcast(bot, targets: list[int], payload: dict) -> tuple[int, int]:
+    sent = 0
+    failed = 0
+    for cid in targets:
+        try:
+            await _send_payload(bot, cid, payload)
+            sent += 1
+            await asyncio.sleep(0.7)
+        except RetryAfter as e:
+            await asyncio.sleep(float(getattr(e, "retry_after", 1)) + 1)
+            try:
+                await _send_payload(bot, cid, payload)
+                sent += 1
+            except Exception:
+                failed += 1
+        except Exception:
+            failed += 1
+            await asyncio.sleep(0.7)
+    return sent, failed
+
+
+async def _finish_broadcast_message(message, payload: dict, mode: str, sent: int, failed: int):
+    try:
+        if payload.get("kind") == "photo":
+            text = payload.get("text", "") or ""
+            caption = (
+                "<b>Broadcast finished</b>\n\n"
+                f"<b>Target:</b> {_mode_label(mode)}\n"
+                f"Sent: <b>{sent}</b>\n"
+                f"Failed: <b>{failed}</b>"
+            )
+            if text:
+                caption += f"\n\n{text}"
+            await message.edit_caption(caption=caption, parse_mode="HTML")
+        else:
+            await message.edit_text(
+                "<b>Broadcast finished</b>\n\n"
+                f"<b>Target:</b> {_mode_label(mode)}\n"
+                f"Sent: <b>{sent}</b>\n"
+                f"Failed: <b>{failed}</b>\n\n"
+                "<b>Message:</b>\n"
+                f"{payload.get('text', '')}",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+    except Exception:
+        pass
+
+
 async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not q or not q.data:
@@ -257,10 +316,8 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if parts[1] == "cancel":
         if len(parts) != 3:
             return
-
         bid = parts[2]
         data = BROADCAST_PENDING.get(bid)
-
         if not data:
             await q.answer("Broadcast request expired.", show_alert=True)
             try:
@@ -268,33 +325,16 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             except Exception:
                 pass
             return
-
-        if not user or user.id != data["owner_id"] or user.id not in OWNER_ID:
+        if not user or user.id != data["owner_id"] or int(user.id) not in OWNER_ID:
             return await q.answer("This is not your broadcast.", show_alert=True)
-
         BROADCAST_PENDING.pop(bid, None)
         await q.answer("Broadcast cancelled.")
-
-        try:
-            return await q.message.edit_text(
-                "<b>Broadcast cancelled</b>",
-                parse_mode="HTML",
-            )
-        except Exception:
-            try:
-                return await q.message.edit_caption(
-                    caption="<b>Broadcast cancelled</b>",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                return
+        return await _edit_broadcast_status(q.message, "<b>Broadcast cancelled</b>")
 
     if len(parts) != 4 or parts[1] != "send":
         return await q.answer()
 
-    mode = parts[2]
-    bid = parts[3]
-
+    mode, bid = parts[2], parts[3]
     if mode not in ("users", "groups", "all"):
         return await q.answer("Invalid target mode.", show_alert=True)
 
@@ -307,84 +347,24 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             pass
         return
 
-    if not user or user.id != data["owner_id"] or user.id not in OWNER_ID:
+    if not user or user.id != data["owner_id"] or int(user.id) not in OWNER_ID:
         return await q.answer("This is not your broadcast.", show_alert=True)
 
     payload = data["payload"]
     targets = await _get_targets(mode)
-
     if not targets:
         BROADCAST_PENDING.pop(bid, None)
         await q.answer()
-        try:
-            return await q.message.edit_text(
-                f"<b>Broadcast aborted</b>\n\nNo targets found for <b>{_mode_label(mode)}</b>.",
-                parse_mode="HTML",
-            )
-        except Exception:
-            try:
-                return await q.message.edit_caption(
-                    caption=f"<b>Broadcast aborted</b>\n\nNo targets found for <b>{_mode_label(mode)}</b>.",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                return
+        return await _edit_broadcast_status(
+            q.message,
+            f"<b>Broadcast aborted</b>\n\nNo targets found for <b>{_mode_label(mode)}</b>.",
+        )
 
     await q.answer(f"Starting broadcast to {_mode_label(mode)}...")
     await _edit_preview_message(q.message, payload, mode=mode)
-
-    sent = 0
-    failed = 0
-
-    for cid in targets:
-        try:
-            await _send_payload(context.bot, cid, payload)
-            sent += 1
-            await asyncio.sleep(0.7)
-
-        except RetryAfter as e:
-            await asyncio.sleep(float(getattr(e, "retry_after", 1)) + 1)
-            try:
-                await _send_payload(context.bot, cid, payload)
-                sent += 1
-            except Exception:
-                failed += 1
-
-        except Exception:
-            failed += 1
-            await asyncio.sleep(0.7)
-
+    sent, failed = await _deliver_broadcast(context.bot, targets, payload)
     BROADCAST_PENDING.pop(bid, None)
-
-    try:
-        if payload.get("kind") == "photo":
-            text = payload.get("text", "") or ""
-            caption = (
-                "<b>Broadcast finished</b>\n\n"
-                f"<b>Target:</b> {_mode_label(mode)}\n"
-                f"Sent: <b>{sent}</b>\n"
-                f"Failed: <b>{failed}</b>"
-            )
-            if text:
-                caption += f"\n\n{text}"
-
-            await q.message.edit_caption(
-                caption=caption,
-                parse_mode="HTML",
-            )
-        else:
-            await q.message.edit_text(
-                "<b>Broadcast finished</b>\n\n"
-                f"<b>Target:</b> {_mode_label(mode)}\n"
-                f"Sent: <b>{sent}</b>\n"
-                f"Failed: <b>{failed}</b>\n\n"
-                "<b>Message:</b>\n"
-                f"{payload.get('text', '')}",
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
-    except Exception:
-        pass
+    await _finish_broadcast_message(q.message, payload, mode, sent, failed)
 
 
 try:

@@ -1,7 +1,9 @@
+import logging
 import os
-import time
 import sqlite3
+import time
 
+log = logging.getLogger(__name__)
 MODERATION_DB = "data/moderation.sqlite3"
 BROADCAST_DB = "data/broadcast.sqlite3"
 SUDO_DB = "data/sudouser.sqlite3"
@@ -67,8 +69,8 @@ def _open(path: str) -> sqlite3.Connection:
         con.execute("PRAGMA journal_mode=WAL;")
         con.execute("PRAGMA synchronous=NORMAL;")
         con.execute("PRAGMA busy_timeout=30000;")
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as e:
+        log.warning("Failed to set PRAGMA for %s: %r", path, e)
     return con
 
 
@@ -103,8 +105,8 @@ def moderation_set(chat_id: int, enabled: bool):
     except Exception:
         try:
             con.execute("ROLLBACK")
-        except Exception:
-            pass
+        except sqlite3.Error as e:
+            log.debug("moderation_set rollback failed: %r", e)
         raise
     finally:
         con.close()
@@ -140,8 +142,8 @@ def sudo_add(user_id: int):
     except Exception:
         try:
             con.execute("ROLLBACK")
-        except Exception:
-            pass
+        except sqlite3.Error as e:
+            log.debug("sudo_add rollback failed: %r", e)
         raise
     finally:
         con.close()
@@ -156,8 +158,8 @@ def sudo_remove(user_id: int):
     except Exception:
         try:
             con.execute("ROLLBACK")
-        except Exception:
-            pass
+        except sqlite3.Error as e:
+            log.debug("sudo_remove rollback failed: %r", e)
         raise
     finally:
         con.close()
@@ -186,7 +188,8 @@ def lookup_user_id(username: str) -> int | None:
             (u,),
         ).fetchone()
         return int(row[0]) if row and row[0] is not None else None
-    except Exception:
+    except sqlite3.Error as e:
+        log.debug("lookup_user_id failed | username=%s err=%r", u, e)
         return None
     finally:
         con.close()

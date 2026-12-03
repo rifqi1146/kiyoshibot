@@ -142,6 +142,7 @@ async def edit_rich(bot, chat_id: int, message_id: int, rich_html: str, plain_ht
         log.debug("edit_message_text fallback failed | err=%r", e)
         return None
 
+
 async def send_rich_with_media(
     bot,
     chat_id: int,

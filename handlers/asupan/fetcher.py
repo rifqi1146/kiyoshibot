@@ -11,6 +11,7 @@ from utils.http import get_http_session
 from utils import scrapling_browser as _sb
 from . import tiktoksource
 from .constants import DEFAULT_ASUPAN_KEYWORDS, ASUPAN_MAX_VIDEO_BYTES
+
 log = logging.getLogger(__name__)
 logging.getLogger("scrapling").setLevel(logging.ERROR)
 
@@ -26,6 +27,7 @@ _RATE_LIMITED = object()
 
 class _RateLimited(Exception):
     pass
+
 
 _VIDEO_POOLS: dict[str, list[dict]] = {}
 _DEFAULT_SCRAPER_POOL: list[dict] = []
@@ -56,6 +58,7 @@ async def _api_gate():
             yield
         finally:
             _LAST_API_TS = time.monotonic()
+
 
 def _load_cf_session() -> dict | None:
     global _CF_SESSION
@@ -305,6 +308,8 @@ async def _prime_and_get_url(video_item: dict) -> str | None:
         if rate_limited and attempt == 0:
             await asyncio.sleep(1.5)
     return None
+
+
 def _lock_busy(lock: asyncio.Lock) -> bool:
     if lock.locked():
         return True
@@ -455,12 +460,15 @@ def _pop_default_scraper_pool() -> tuple[dict | None, str | None]:
         _schedule_default_scraper_refill()
     return item, item.get("_kw") or _DEFAULT_KEYWORD_SCRAPER
 
+
 async def warm_default_pool() -> None:
     if not tiktoksource.configured():
         return
     async with _DEFAULT_META_LOCK:
         if not _DEFAULT_SCRAPER_POOL:
             await _fill_default_scraper_pool_locked()
+
+
 async def _acquire_item_scraper(keyword: str | None) -> tuple[dict | None, str | None]:
     if keyword and keyword.strip():
         q = keyword.strip()
@@ -589,35 +597,6 @@ async def fetch_asupan_media(keyword: str | None = None) -> dict:
                 }
             log.debug("[ASUPAN] fetched source=tikwm | id=%s", video_item.get("id"))
             return {"url": final_url, "source": "tikwm", "keyword": keyword, "id": video_item.get("id")}
-        log.warning("Failed to resolve video id=%s, trying another video", video_item.get("id"))
-
-    raise RuntimeError("Failed to get stream URL from asupan video")
-
-
-async def fetch_asupan_tikwm(keyword: str | None = None) -> str:
-    if tiktoksource.configured():
-        try:
-            for _ in range(4):
-                vid, kw_used = await _acquire_item_scraper(keyword)
-                if not vid:
-                    break
-                url = await _prime_and_get_url(vid)
-                if url:
-                    log.info("[ASUPAN] source=scraper | keyword=%r id=%s", kw_used, vid.get("id"))
-                    return url
-            log.info("[ASUPAN] source=scraper empty -> falling back to tikwm")
-        except Exception as e:
-            log.warning("[ASUPAN] source=scraper error (%r) -> falling back", e)
-
-    for _ in range(3):
-        video_item = await _acquire_item(keyword)
-        if not video_item:
-            break
-
-        final_url = await _prime_and_get_url(video_item)
-        if final_url:
-            log.info("[ASUPAN] source=tikwm | id=%s", video_item.get("id"))
-            return final_url
         log.warning("Failed to resolve video id=%s, trying another video", video_item.get("id"))
 
     raise RuntimeError("Failed to get stream URL from asupan video")

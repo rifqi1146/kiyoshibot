@@ -10,7 +10,7 @@ import logging
 from telegram.error import RetryAfter
 
 from handlers.dl.constants import TMP_DIR
-from handlers.dl.progress import render_progress_text, edit_status
+from handlers.dl.progress import edit_status, prune_edit_cache, render_progress_text
 from utils.config import LOG_CHAT_ID
 
 from .constants import (
@@ -449,7 +449,10 @@ async def _safe_edit_progress(
 async def _safe_edit_status(bot, chat_id, status_msg_id, text: str, min_interval: float = 1.2):
     if not status_msg_id:
         return
-    cache = getattr(bot, "_status_edit_cache", {})
+    cache = getattr(bot, "_status_edit_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(bot, "_status_edit_cache", cache)
     key = (chat_id, status_msg_id)
     now = time.monotonic()
     prev = cache.get(key) or {}
@@ -467,7 +470,7 @@ async def _safe_edit_status(bot, chat_id, status_msg_id, text: str, min_interval
                 disable_web_page_preview=True,
             )
             cache[key] = {"text": text, "ts": time.monotonic()}
-            setattr(bot, "_status_edit_cache", cache)
+            prune_edit_cache(cache)
             return
         except RetryAfter as e:
             wait_time = max(int(getattr(e, "retry_after", 1)), 1)

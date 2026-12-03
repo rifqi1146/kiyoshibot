@@ -2,27 +2,19 @@ import asyncio
 import logging
 import os
 import shutil
-import subprocess
-import time
 import uuid
 from urllib.parse import urlparse
 
-from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
-from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
-from .extractor import (
-    download_video,
-    fetch_detail,
-    fetch_streams,
-    parse_moviebox_url,
-    resolve_moviebox_streams,
-)
-from .constants import MOVIEBOX_HOSTS, MOVIEBOX_PROGRESS_INTERVAL
+from handlers.dl.constants import TMP_DIR
+from handlers.dl.progress import edit_status
+from handlers.dl.utils import TTLProbeCache, extract_mp3_ffmpeg, sanitize_filename
+
+from .constants import MOVIEBOX_HOSTS
+from .extractor import download_video, fetch_detail, fetch_streams, parse_moviebox_url
 
 log = logging.getLogger(__name__)
 
-_PROBE_CACHE: dict = {}
-_CACHE_TTL = 300.0
-
+_PROBE_CACHE = TTLProbeCache(300.0)
 
 def is_moviebox_url(url: str) -> bool:
     parsed = urlparse((url or "").strip())
@@ -35,30 +27,10 @@ def is_moviebox_url(url: str) -> bool:
     return path.startswith("movies/") or path.startswith("moviesDetail/")
 
 
-def _prune_cache():
-    now = time.time()
-    for key in [k for k, v in list(_PROBE_CACHE.items()) if now - v.get("ts", 0) > _CACHE_TTL]:
-        _PROBE_CACHE.pop(key, None)
-
-
-def cache_probe(post_url: str, probe: dict) -> None:
-    _prune_cache()
-    _PROBE_CACHE[(post_url or "").strip()] = {"ts": time.time(), "probe": probe}
-
-
-def peek_probe(post_url: str) -> dict | None:
-    item = _PROBE_CACHE.get((post_url or "").strip())
-    if not item:
-        return None
-    if time.time() - item.get("ts", 0) > _CACHE_TTL:
-        _PROBE_CACHE.pop((post_url or "").strip(), None)
-        return None
-    return item.get("probe")
-
 
 def probe_moviebox(raw_url: str, season: int | None = None, episode: int | None = None) -> dict:
     url = (raw_url or "").strip()
-    cached = peek_probe(url)
+    cached = _PROBE_CACHE.get(url)
     if cached:
         if (season is None or cached.get("season") == season) and (episode is None or cached.get("episode") == episode):
             return cached
@@ -134,7 +106,7 @@ def probe_moviebox(raw_url: str, season: int | None = None, episode: int | None 
         "variants": clean,
         "res_list": clean,
     }
-    cache_probe(url, probe)
+    _PROBE_CACHE.set(url, probe)
     return probe
 
 
@@ -154,14 +126,13 @@ async def moviebox_download(
     del has_audio, known_size
     url = (raw_url or "").strip()
 
-    probe = peek_probe(url)
+    probe = _PROBE_CACHE.get(url)
     if not probe or (
         (season is not None and probe.get("season") != season)
         or (episode is not None and probe.get("episode") != episode)
     ):
         probe = await asyncio.to_thread(probe_moviebox, url, season, episode)
-        cache_probe(url, probe)
-
+        _PROBE_CACHE.set(url, probe)
     title = probe.get("title") or "MovieBox Video"
     variants = probe.get("variants") or []
     chosen_fid = (format_id or "").strip().lower()
@@ -179,7 +150,6 @@ async def moviebox_download(
     try:
         notify = bool(status_msg_id)
         if notify and not metadata_ready:
-            from handlers.dl.progress import edit_status
             await edit_status(
                 bot, chat_id, status_msg_id,
                 f"<b>Downloading {title}...</b>", label="MovieBox",
@@ -199,22 +169,10 @@ async def moviebox_download(
         )
         final_path = res["path"]
 
+        file_prefix = uuid.uuid4().hex[:10]
         if fmt_key == "mp3":
-            mp3_path = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp3")
-            ffmpeg_cmd = [
-                "ffmpeg", "-y", "-i", final_path,
-                "-vn", "-c:a", "libmp3lame", "-q:a", "2",
-                mp3_path,
-            ]
-            proc = await asyncio.to_thread(
-                subprocess.Popen,
-                ffmpeg_cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            await asyncio.to_thread(proc.wait)
-            if proc.returncode != 0 or not os.path.exists(mp3_path):
-                raise RuntimeError("Failed to extract MP3 audio from video.")
+            mp3_path = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp3")
+            await extract_mp3_ffmpeg(final_path, mp3_path)
             return {
                 "path": mp3_path,
                 "title": title,
@@ -223,7 +181,7 @@ async def moviebox_download(
                 "artist": "MovieBox",
             }
 
-        out_video = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp4")
+        out_video = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp4")
         shutil.move(final_path, out_video)
         height = target.get("height", 720)
         width = target.get("width") or (1280 if height >= 720 else 854)

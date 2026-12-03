@@ -7,16 +7,18 @@ import asyncio
 from urllib.parse import urlparse
 from curl_cffi import requests as curl_requests
 
+from handlers.dl.aria2 import download_aria2
 from handlers.dl.constants import MAX_TG_SIZE
-from handlers.dl.utils import FileSizeLimitExceeded
 from handlers.dl.progress import TransferStats
+from handlers.dl.utils import FileSizeLimitExceeded
+
 from .constants import (
-    UA,
     HTTP_TIMEOUT,
-    SPANKBANG_REFERER,
-    SPANKBANG_QUALITIES,
-    SPANKBANG_PROGRESS_INTERVAL,
     SPANKBANG_BROWSER_TIMEOUT_MS,
+    SPANKBANG_PROGRESS_INTERVAL,
+    SPANKBANG_QUALITIES,
+    SPANKBANG_REFERER,
+    UA,
 )
 
 log = logging.getLogger(__name__)
@@ -76,17 +78,16 @@ def _parse_stream_data(html_text: str) -> dict | None:
 
 def _fetch_page_curl(url: str, cookies: dict | None, ua: str | None) -> tuple[int, str]:
     headers = {"User-Agent": ua or UA, "Referer": SPANKBANG_REFERER}
-    sess = curl_requests.Session(impersonate="chrome")
-    if cookies:
-        for k, v in cookies.items():
-            sess.cookies.set(k, v, domain=".spankbang.com")
-    try:
-        r = sess.get(url, headers=headers, timeout=HTTP_TIMEOUT, allow_redirects=True)
-        return r.status_code, r.text or ""
-    except Exception as e:
-        log.debug("SpankBang curl fetch failed | url=%s err=%r", url, e)
-        return 0, ""
-
+    with curl_requests.Session(impersonate="chrome") as sess:
+        if cookies:
+            for k, v in cookies.items():
+                sess.cookies.set(k, v, domain=".spankbang.com")
+        try:
+            r = sess.get(url, headers=headers, timeout=HTTP_TIMEOUT, allow_redirects=True)
+            return r.status_code, r.text or ""
+        except Exception as e:
+            log.debug("SpankBang curl fetch failed | url=%s err=%r", url, e)
+            return 0, ""
 
 def _fetch_page_browser(url: str) -> str:
     global _BROWSER_UA
@@ -285,7 +286,6 @@ async def download_video(
         )
 
     try:
-        from handlers.dl.aria2 import download_aria2
         ok = await download_aria2(
             dl_url,
             out_path,
@@ -318,7 +318,9 @@ async def download_video(
             timeout=HTTP_TIMEOUT,
         )
         if resp.status_code not in (200, 206):
-            raise RuntimeError(f"HTTP {resp.status_code} while downloading video.")
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP {code} while downloading video.")
         return resp
 
     resp = await asyncio.to_thread(_open_stream)
@@ -336,17 +338,17 @@ async def download_video(
     stats = TransferStats(total)
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=512 * 1024):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                stats.sample(stats.downloaded + len(chunk))
-                if stats.downloaded > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
-        resp.close()
-
+        try:
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=512 * 1024):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    stats.sample(stats.downloaded + len(chunk))
+                    if stats.downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            resp.close()
     if notify and status_msg_id:
         await stats.emit(
             bot=bot, chat_id=chat_id, status_msg_id=status_msg_id,

@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 import html
 import logging
@@ -448,7 +446,7 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def setsearch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
-    if not msg or not user or user.id not in OWNER_ID:
+    if not msg or not user or int(user.id) not in OWNER_ID:
         return
 
     engine = search_settings.get_search_engine()

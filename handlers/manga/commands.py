@@ -6,11 +6,10 @@ from telegram.ext import ContextTypes
 from database import premium
 from database.nsfw_db import is_nsfw_allowed
 from handlers.join import require_join_or_block
-from utils.menu_lock import register_message_owner
+from utils.menu_lock import message_id_from_send, register_message_owner
 from utils.rich_search import edit_search_rich
 
-from .constants import NH_API_URL, NH_HEADERS
-from .http import _escape, fetch_json
+from .http import _escape, send_detail_view
 from .nhentai import fetch_detail_view as nh_fetch_detail_view
 from .search import (
     LABEL_BY_SOURCE,
@@ -20,6 +19,7 @@ from .search import (
     render_search_page,
     store_search,
 )
+from .state import set_reply_target
 
 log = logging.getLogger(__name__)
 
@@ -80,8 +80,6 @@ async def manga_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rich_html, plain_html, markup, cover_url = await nh_fetch_detail_view(full_query)
         if not rich_html:
             return await status.edit_text("❌ Doujin not found (invalid code).", parse_mode="HTML")
-        from .http import send_detail_view
-        from .state import set_reply_target
         try:
             await status.delete()
         except Exception:
@@ -92,7 +90,7 @@ async def manga_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_to_message_id=msg.message_id,
         )
         if sent:
-            msg_id = sent.get("message_id") if isinstance(sent, dict) else getattr(sent, "message_id", None)
+            msg_id = message_id_from_send(sent)
             if msg_id:
                 set_reply_target(status.chat_id, msg_id, msg.message_id)
         return
@@ -116,3 +114,4 @@ async def manga_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     })
     rich, plain, markup = render_search_page(source, sid, get_search(context, sid))
     await edit_search_rich(context.bot, status.chat_id, status.message_id, rich, plain, markup)
+    register_message_owner(status.chat_id, status.message_id, user.id if user else 0)

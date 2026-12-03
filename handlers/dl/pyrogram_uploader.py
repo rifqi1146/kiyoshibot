@@ -1,96 +1,109 @@
-import os
-import time
 import asyncio
 import logging
-from utils.config import BOT_TOKEN
+import os
+import time
+
 from telegram.error import RetryAfter
+from utils.config import BOT_TOKEN
+
+from .progress import TransferStats, log_done, render_progress_text
 from .utils import format_size
-from .progress import TransferStats, render_progress_text, log_done
 
-log=logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 try:
-    from pyrogram import Client,enums,errors
+    from pyrogram import Client, enums, errors
 except Exception as e:
-    Client=None
-    enums=None
-    errors=None
-    log.warning("Pyrofork import failed | err=%r",e)
+    Client = None
+    enums = None
+    errors = None
+    log.warning("Pyrofork import failed | err=%r", e)
 
-_CLIENT=None
-_CLIENT_LOCK=asyncio.Lock()
-_PROGRESS_LOCKS={}
-_PYROFORK_STATE={
-    "enabled":True,
-    "session_name":"pyrogram_bot",
-    "workdir":"tgdata",
-    "no_updates":False,
-    "max_concurrent_transmissions":10,
-    "progress_min_bytes":5*1024*1024,
-    "progress_small_limit":100*1024*1024,
-    "progress_small_interval":3.0,
-    "progress_large_interval":10.0,
-    "progress_step":5.0,
-    "start_timeout":20.0,
-    "resolved_chats":{},
+_CLIENT = None
+_CLIENT_LOCK = asyncio.Lock()
+_PROGRESS_LOCKS = {}
+_PYROFORK_STATE = {
+    "enabled": True,
+    "session_name": "pyrogram_bot",
+    "workdir": "tgdata",
+    "no_updates": False,
+    "max_concurrent_transmissions": 10,
+    "progress_min_bytes": 5 * 1024 * 1024,
+    "progress_small_limit": 100 * 1024 * 1024,
+    "progress_small_interval": 3.0,
+    "progress_large_interval": 10.0,
+    "progress_step": 5.0,
+    "start_timeout": 20.0,
+    "resolved_chats": {},
 }
 
-def set_pyrofork_enabled(enabled:bool)->bool:
-    _PYROFORK_STATE["enabled"]=bool(enabled)
+
+def set_pyrofork_enabled(enabled: bool) -> bool:
+    _PYROFORK_STATE["enabled"] = bool(enabled)
     return _PYROFORK_STATE["enabled"]
 
-def set_pyrofork_max_concurrent_transmissions(value:int)->int:
-    value=max(1,min(int(value or 1),8))
-    _PYROFORK_STATE["max_concurrent_transmissions"]=value
+
+def set_pyrofork_max_concurrent_transmissions(value: int) -> int:
+    value = max(1, min(int(value or 1), 8))
+    _PYROFORK_STATE["max_concurrent_transmissions"] = value
     return value
 
-def get_pyrofork_state()->dict:
+
+def get_pyrofork_state() -> dict:
     return dict(_PYROFORK_STATE)
 
-def _progress_interval(file_size:int)->float:
-    return _PYROFORK_STATE["progress_small_interval"] if file_size<_PYROFORK_STATE["progress_small_limit"] else _PYROFORK_STATE["progress_large_interval"]
+
+def _progress_interval(file_size: int) -> float:
+    return _PYROFORK_STATE["progress_small_interval"] if file_size < _PYROFORK_STATE["progress_small_limit"] else _PYROFORK_STATE["progress_large_interval"]
+
 
 def _get_progress_lock(key):
-    lock=_PROGRESS_LOCKS.get(key)
+    lock = _PROGRESS_LOCKS.get(key)
     if lock is None:
-        lock=asyncio.Lock()
-        _PROGRESS_LOCKS[key]=lock
+        lock = asyncio.Lock()
+        _PROGRESS_LOCKS[key] = lock
     return lock
 
-def _drop_progress_lock(key):
-    lock=_PROGRESS_LOCKS.get(key)
-    if lock and not lock.locked():
-        _PROGRESS_LOCKS.pop(key,None)
 
-def _is_reply_not_found_error(exc:Exception)->bool:
-    text=(str(exc) or "").lower()
-    keys=("replied message not found","message to be replied not found","reply message not found","reply_to_message_id")
+def _drop_progress_lock(key):
+    lock = _PROGRESS_LOCKS.get(key)
+    if lock and not lock.locked():
+        _PROGRESS_LOCKS.pop(key, None)
+
+
+def _is_reply_not_found_error(exc: Exception) -> bool:
+    text = (str(exc) or "").lower()
+    keys = ("replied message not found", "message to be replied not found", "reply message not found", "reply_to_message_id")
     return any(k in text for k in keys)
 
-def _flood_wait_seconds(exc:Exception)->int:
-    flood_cls=getattr(errors,"FloodWait",None) if errors else None
-    if flood_cls and isinstance(exc,flood_cls):
-        return max(int(getattr(exc,"value",1)),1)
+
+def _flood_wait_seconds(exc: Exception) -> int:
+    flood_cls = getattr(errors, "FloodWait", None) if errors else None
+    if flood_cls and isinstance(exc, flood_cls):
+        return max(int(getattr(exc, "value", 1)), 1)
     return 0
 
-async def _disconnect_client(client,label:str):
+
+async def _disconnect_client(client, label: str):
     try:
         if client and client.is_connected:
             await client.stop()
-            log.info("Pyrofork uploader disconnected | reason=%s",label)
+            log.info("Pyrofork uploader disconnected | reason=%s", label)
     except Exception as e:
-        log.warning("Pyrofork uploader disconnect failed | reason=%s err=%r",label,e)
+        log.warning("Pyrofork uploader disconnect failed | reason=%s err=%r", label, e)
 
-def _build_client_kwargs(api_id,api_hash,parse_mode):
+
+def _build_client_kwargs(api_id, api_hash, parse_mode):
     return {
-        "name":_PYROFORK_STATE["session_name"],
-        "api_id":int(api_id),
-        "api_hash":api_hash,
-        "bot_token":BOT_TOKEN,
-        "workdir":_PYROFORK_STATE["workdir"],
-        "no_updates":_PYROFORK_STATE["no_updates"],
-        "parse_mode":parse_mode,
-        "max_concurrent_transmissions":_PYROFORK_STATE["max_concurrent_transmissions"],
+        "name": _PYROFORK_STATE["session_name"],
+        "api_id": int(api_id),
+        "api_hash": api_hash,
+        "bot_token": BOT_TOKEN,
+        "workdir": _PYROFORK_STATE["workdir"],
+        "no_updates": _PYROFORK_STATE["no_updates"],
+        "parse_mode": parse_mode,
+        "max_concurrent_transmissions": _PYROFORK_STATE["max_concurrent_transmissions"],
     }
+
 
 async def _get_client():
     global _CLIENT
@@ -98,29 +111,29 @@ async def _get_client():
         raise RuntimeError("Pyrofork upload disabled")
     if Client is None:
         raise RuntimeError("Pyrofork is not installed")
-    api_id=os.getenv("TG_API_ID") or os.getenv("API_ID")
-    api_hash=os.getenv("TG_API_HASH") or os.getenv("API_HASH")
+    api_id = os.getenv("TG_API_ID") or os.getenv("API_ID")
+    api_hash = os.getenv("TG_API_HASH") or os.getenv("API_HASH")
     if not api_id or not api_hash:
         raise RuntimeError("TG_API_ID/TG_API_HASH is not configured")
     async with _CLIENT_LOCK:
         if _CLIENT and _CLIENT.is_connected:
             return _CLIENT
         if _CLIENT:
-            await _disconnect_client(_CLIENT,"reconnect")
-            _CLIENT=None
-        os.makedirs(_PYROFORK_STATE["workdir"],exist_ok=True)
-        parse_mode=enums.ParseMode.HTML if enums else "html"
-        kwargs=_build_client_kwargs(api_id,api_hash,parse_mode)
+            await _disconnect_client(_CLIENT, "reconnect")
+            _CLIENT = None
+        os.makedirs(_PYROFORK_STATE["workdir"], exist_ok=True)
+        parse_mode = enums.ParseMode.HTML if enums else "html"
+        kwargs = _build_client_kwargs(api_id, api_hash, parse_mode)
         try:
-            _CLIENT=Client(**kwargs)
+            _CLIENT = Client(**kwargs)
         except TypeError as e:
             if "max_concurrent_transmissions" not in str(e):
                 raise
-            kwargs.pop("max_concurrent_transmissions",None)
-            _CLIENT=Client(**kwargs)
+            kwargs.pop("max_concurrent_transmissions", None)
+            _CLIENT = Client(**kwargs)
             log.warning("Pyrofork max_concurrent_transmissions unsupported by installed version")
         try:
-            await asyncio.wait_for(_CLIENT.start(),timeout=_PYROFORK_STATE["start_timeout"])
+            await asyncio.wait_for(_CLIENT.start(), timeout=_PYROFORK_STATE["start_timeout"])
         except asyncio.TimeoutError:
             log.warning(
                 "Pyrofork uploader start timeout %ss | lanjut tanpa Pyrofork",
@@ -130,14 +143,14 @@ async def _get_client():
                 await _CLIENT.stop()
             except Exception:
                 pass
-            _CLIENT=None
+            _CLIENT = None
             raise RuntimeError("Pyrofork start timeout")
         except Exception:
             try:
                 await _CLIENT.stop()
             except Exception:
                 pass
-            _CLIENT=None
+            _CLIENT = None
             raise
         log.info(
             "Pyrofork uploader ready | session=%s workdir=%s no_updates=%s max_transmissions=%s",
@@ -148,45 +161,47 @@ async def _get_client():
         )
         return _CLIENT
 
-async def _resolve_pyrogram_chat_id(bot,client,chat_id):
-    cache=_PYROFORK_STATE["resolved_chats"]
-    cache_key=str(chat_id)
-    cached=cache.get(cache_key)
+
+async def _resolve_pyrogram_chat_id(bot, client, chat_id):
+    cache = _PYROFORK_STATE["resolved_chats"]
+    cache_key = str(chat_id)
+    cached = cache.get(cache_key)
     if cached is not None:
         try:
             await client.resolve_peer(cached)
             return cached
         except Exception as e:
-            log.warning("Pyrofork cached peer invalid | chat_id=%s cached=%s err=%r",chat_id,cached,e)
-            cache.pop(cache_key,None)
+            log.warning("Pyrofork cached peer invalid | chat_id=%s cached=%s err=%r", chat_id, cached, e)
+            cache.pop(cache_key, None)
     try:
         await client.resolve_peer(chat_id)
-        cache[cache_key]=chat_id
+        cache[cache_key] = chat_id
         return chat_id
     except Exception as e:
-        log.warning("Pyrofork resolve_peer by id failed | chat_id=%s err=%r",chat_id,e)
+        log.warning("Pyrofork resolve_peer by id failed | chat_id=%s err=%r", chat_id, e)
     try:
-        chat=await client.get_chat(chat_id)
-        cid=getattr(chat,"id",None)
+        chat = await client.get_chat(chat_id)
+        cid = getattr(chat, "id", None)
         if cid is not None:
             await client.resolve_peer(cid)
-            cache[cache_key]=cid
-            log.info("Pyrofork peer resolved by get_chat | chat_id=%s resolved=%s",chat_id,cid)
+            cache[cache_key] = cid
+            log.info("Pyrofork peer resolved by get_chat | chat_id=%s resolved=%s", chat_id, cid)
             return cid
     except Exception as e:
-        log.warning("Pyrofork get_chat resolve failed | chat_id=%s err=%r",chat_id,e)
+        log.warning("Pyrofork get_chat resolve failed | chat_id=%s err=%r", chat_id, e)
     try:
-        tg_chat=await bot.get_chat(chat_id)
-        username=(getattr(tg_chat,"username",None) or "").strip()
+        tg_chat = await bot.get_chat(chat_id)
+        username = (getattr(tg_chat, "username", None) or "").strip()
         if username:
-            target=f"@{username}"
+            target = f"@{username}"
             await client.resolve_peer(target)
-            cache[cache_key]=target
-            log.info("Pyrofork peer resolved by username | chat_id=%s username=%s",chat_id,target)
+            cache[cache_key] = target
+            log.info("Pyrofork peer resolved by username | chat_id=%s username=%s", chat_id, target)
             return target
     except Exception as e:
-        log.warning("Pyrofork username resolve failed | chat_id=%s err=%r",chat_id,e)
+        log.warning("Pyrofork username resolve failed | chat_id=%s err=%r", chat_id, e)
     raise RuntimeError(f"Pyrofork peer not resolved: {chat_id}")
+
 
 async def warmup_pyrogram_uploader(app=None):
     if not _PYROFORK_STATE["enabled"]:
@@ -196,136 +211,165 @@ async def warmup_pyrogram_uploader(app=None):
         await _get_client()
         log.info("Pyrofork uploader warmup done")
     except Exception as e:
-        log.warning("Pyrofork uploader warmup failed | err=%r",e)
+        log.warning("Pyrofork uploader warmup failed | err=%r", e)
+
 
 async def shutdown_pyrogram_uploader(app=None):
     global _CLIENT
-    await _disconnect_client(_CLIENT,"shutdown")
-    _CLIENT=None
+    await _disconnect_client(_CLIENT, "shutdown")
+    _CLIENT = None
 
-async def _safe_edit_upload(bot,chat_id,message_id,current,total,started,label="Uploading video"):
+
+async def _safe_edit_upload(bot, chat_id, message_id, current, total, started, label="Uploading video"):
     if not message_id:
         return
-    key=(int(chat_id),int(message_id))
-    lock=_get_progress_lock(key)
+    key = (int(chat_id), int(message_id))
+    lock = _get_progress_lock(key)
     async with lock:
         try:
-            current=max(int(current or 0),0)
-            total=max(int(total or 0),0)
-            elapsed=max(time.monotonic()-started,0.001)
-            speed=current/elapsed
-            remaining=max(total-current,0)
-            eta=(remaining/speed) if speed>0 and total else None
-            text=render_progress_text(
+            current = max(int(current or 0), 0)
+            total = max(int(total or 0), 0)
+            elapsed = max(time.monotonic() - started, 0.001)
+            speed = current / elapsed
+            remaining = max(total - current, 0)
+            eta = (remaining / speed) if speed > 0 and total else None
+            text = render_progress_text(
                 label,
                 downloaded=current,
                 total=total,
                 speed_bps=speed,
                 eta_seconds=eta,
             )
-            await bot.edit_message_text(chat_id=chat_id,message_id=message_id,text=text,parse_mode="HTML",disable_web_page_preview=True)
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
         except RetryAfter as e:
-            wait=max(int(getattr(e,"retry_after",1)),1)
-            log.warning("Pyrofork progress RetryAfter | chat_id=%s wait=%s",chat_id,wait)
-            await asyncio.sleep(wait+1)
+            wait = max(int(getattr(e, "retry_after", 1)), 1)
+            log.warning("Pyrofork progress RetryAfter | chat_id=%s wait=%s", chat_id, wait)
+            await asyncio.sleep(wait + 1)
         except Exception as e:
             if "message is not modified" not in str(e).lower():
-                log.warning("Pyrofork upload progress edit failed | chat_id=%s err=%r",chat_id,e)
+                log.warning("Pyrofork upload progress edit failed | chat_id=%s err=%r", chat_id, e)
 
-def _make_progress_callback(bot,chat_id,status_msg_id,file_size,started,show_progress,interval,label):
-    state={"last_ts":0.0,"last_pct":-1.0,"task":None}
-    stats=TransferStats(file_size,started=started)
-    loop=asyncio.get_running_loop()
-    def progress_callback(current,total):
+
+def _make_progress_callback(bot, chat_id, status_msg_id, file_size, started, show_progress, interval, label):
+    state = {"last_ts": 0.0, "last_pct": -1.0, "task": None}
+    stats = TransferStats(file_size, started=started)
+    loop = asyncio.get_running_loop()
+
+    def progress_callback(current, total):
         if not total:
             return
-        if file_size and total<file_size*0.8:
+        if file_size and total < file_size * 0.8:
             return
-        now=time.monotonic()
-        current=max(int(current or 0),0)
-        total=max(int(total or 0),0)
-        pct=(current/total*100) if total else 0
-        stats.total=total
-        stats.sample(current,now=now)
-        if stats.should_log(interval,now=now):
-            stats.log("Pyrofork upload",label=label)
+        now = time.monotonic()
+        current = max(int(current or 0), 0)
+        total = max(int(total or 0), 0)
+        pct = (current / total * 100) if total else 0
+        stats.total = total
+        stats.sample(current, now=now)
+        if stats.should_log(interval, now=now):
+            stats.log("Pyrofork upload", label=label)
         if not show_progress:
             return
-        if pct<100 and now-state["last_ts"]<interval:
+        if pct < 100 and now - state["last_ts"] < interval:
             return
-        if pct<100 and state["last_pct"]>=0 and pct-state["last_pct"]<_PYROFORK_STATE["progress_step"]:
+        if pct < 100 and state["last_pct"] >= 0 and pct - state["last_pct"] < _PYROFORK_STATE["progress_step"]:
             return
+
         def schedule():
             if state["task"] and not state["task"].done():
                 return
-            state["last_ts"]=now
-            state["last_pct"]=pct
-            state["task"]=loop.create_task(_safe_edit_upload(bot,chat_id,status_msg_id,current,total,started,label=label))
+            state["last_ts"] = now
+            state["last_pct"] = pct
+            state["task"] = loop.create_task(_safe_edit_upload(bot, chat_id, status_msg_id, current, total, started, label=label))
+
         loop.call_soon_threadsafe(schedule)
-    return progress_callback,state
 
-async def _wait_last_progress_task(state:dict):
-    task=state.get("task")
+    return progress_callback, state
+
+
+async def _wait_last_progress_task(state: dict):
+    task = state.get("task")
     if task:
-        await asyncio.gather(task,return_exceptions=True)
+        await asyncio.gather(task, return_exceptions=True)
 
-async def _send_video(client,kwargs):
+
+async def _send_video(client, kwargs):
     try:
         return await client.send_video(**kwargs)
     except TypeError as e:
-        text=str(e)
+        text = str(e)
         if "message_thread_id" in text and "message_thread_id" in kwargs:
-            kwargs.pop("message_thread_id",None)
+            kwargs.pop("message_thread_id", None)
             return await client.send_video(**kwargs)
         if "thumb" in text and "thumb" in kwargs:
-            kwargs["thumbnail"]=kwargs.pop("thumb")
+            kwargs["thumbnail"] = kwargs.pop("thumb")
             return await client.send_video(**kwargs)
         raise
     except Exception as e:
-        wait=_flood_wait_seconds(e)
-        if wait>0:
-            log.warning("Pyrofork send_video FloodWait | wait=%s",wait)
-            await asyncio.sleep(wait+1)
+        wait = _flood_wait_seconds(e)
+        if wait > 0:
+            log.warning("Pyrofork send_video FloodWait | wait=%s", wait)
+            await asyncio.sleep(wait + 1)
             return await client.send_video(**kwargs)
         raise
 
-async def try_send_video_via_pyrogram(bot,chat_id,status_msg_id,file_path,caption,reply_to=None,message_thread_id=None,duration=None,width=None,height=None,thumb_path=None,has_spoiler=False):
+
+async def try_send_video_via_pyrogram(
+    bot,
+    chat_id,
+    status_msg_id,
+    file_path,
+    caption,
+    reply_to=None,
+    message_thread_id=None,
+    duration=None,
+    width=None,
+    height=None,
+    thumb_path=None,
+    has_spoiler=False,
+):
     if not _PYROFORK_STATE["enabled"]:
         return False
     if not file_path or not os.path.exists(file_path):
         return False
-    key=(int(chat_id),int(status_msg_id) if status_msg_id else 0)
-    file_size=os.path.getsize(file_path)
-    show_progress=bool(status_msg_id) and file_size>=_PYROFORK_STATE["progress_min_bytes"]
-    interval=_progress_interval(file_size)
-    started=time.monotonic()
-    state={"task":None}
+    key = (int(chat_id), int(status_msg_id) if status_msg_id else 0)
+    file_size = os.path.getsize(file_path)
+    show_progress = bool(status_msg_id) and file_size >= _PYROFORK_STATE["progress_min_bytes"]
+    interval = _progress_interval(file_size)
+    started = time.monotonic()
+    state = {"task": None}
     try:
-        client=await _get_client()
-        target_chat_id=await _resolve_pyrogram_chat_id(bot,client,chat_id)
-        progress_callback,state=_make_progress_callback(bot,chat_id,status_msg_id,file_size,started,show_progress,interval,"Uploading video")
-        kwargs={
-            "chat_id":target_chat_id,
-            "video":file_path,
-            "caption":caption,
-            "parse_mode":enums.ParseMode.HTML if enums else None,
-            "supports_streaming":True,
-            "disable_notification":True,
-            "reply_to_message_id":reply_to,
-            "progress":progress_callback,
+        client = await _get_client()
+        target_chat_id = await _resolve_pyrogram_chat_id(bot, client, chat_id)
+        progress_callback, state = _make_progress_callback(bot, chat_id, status_msg_id, file_size, started, show_progress, interval, "Uploading video")
+        kwargs = {
+            "chat_id": target_chat_id,
+            "video": file_path,
+            "caption": caption,
+            "parse_mode": enums.ParseMode.HTML if enums else None,
+            "supports_streaming": True,
+            "disable_notification": True,
+            "reply_to_message_id": reply_to,
+            "progress": progress_callback,
         }
         if message_thread_id:
-            kwargs["message_thread_id"]=message_thread_id
+            kwargs["message_thread_id"] = message_thread_id
         if duration:
-            kwargs["duration"]=int(duration)
+            kwargs["duration"] = int(duration)
         if width:
-            kwargs["width"]=int(width)
+            kwargs["width"] = int(width)
         if height:
-            kwargs["height"]=int(height)
+            kwargs["height"] = int(height)
         if thumb_path and os.path.exists(thumb_path):
-            kwargs["thumb"]=thumb_path
+            kwargs["thumb"] = thumb_path
         if has_spoiler:
-            kwargs["has_spoiler"]=True
+            kwargs["has_spoiler"] = True
         log.info(
             "Pyrofork upload start | chat_id=%s target=%s file=%s size=%s progress=%s interval=%.1fs max_transmissions=%s",
             chat_id,
@@ -337,20 +381,20 @@ async def try_send_video_via_pyrogram(bot,chat_id,status_msg_id,file_path,captio
             _PYROFORK_STATE["max_concurrent_transmissions"],
         )
         try:
-            sent=await _send_video(client,kwargs)
+            await _send_video(client, kwargs)
         except Exception as e:
             if reply_to and _is_reply_not_found_error(e):
-                kwargs.pop("reply_to_message_id",None)
-                sent=await _send_video(client,kwargs)
+                kwargs.pop("reply_to_message_id", None)
+                await _send_video(client, kwargs)
             else:
                 raise
         await _wait_last_progress_task(state)
-        elapsed=time.monotonic()-started
-        avg=file_size/max(elapsed,0.001)
-        log_done("Pyrofork upload",label=os.path.basename(file_path),size=file_size,elapsed=elapsed,avg_bps=avg)
+        elapsed = time.monotonic() - started
+        avg = file_size / max(elapsed, 0.001)
+        log_done("Pyrofork upload", label=os.path.basename(file_path), size=file_size, elapsed=elapsed, avg_bps=avg)
         return True
     except Exception as e:
-        log.warning("Pyrofork upload failed, fallback to PTB | chat_id=%s file=%s err=%r",chat_id,os.path.basename(file_path),e)
+        log.warning("Pyrofork upload failed, fallback to PTB | chat_id=%s file=%s err=%r", chat_id, os.path.basename(file_path), e)
         return False
     finally:
         await _wait_last_progress_task(state)

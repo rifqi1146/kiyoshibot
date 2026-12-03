@@ -25,20 +25,24 @@ class _PooledConnection(sqlite3.Connection):
         try:
             if self.in_transaction:
                 self.rollback()
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as e:
+            log.debug("Pooled connection close rollback failed: %r", e)
         try:
             self.row_factory = None
-        except Exception:
-            pass
+        except Exception as e:
+            log.debug("Pooled connection close row_factory reset failed: %r", e)
 
 
 def _release(con: sqlite3.Connection) -> None:
     try:
         if con.in_transaction:
             con.rollback()
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as e:
+        log.debug("Pooled connection release rollback failed: %r", e)
+    try:
+        con.row_factory = None
+    except Exception as e:
+        log.debug("Pooled connection release row_factory reset failed: %r", e)
 
 
 def _open_pooled(db_path: str) -> sqlite3.Connection:
@@ -52,8 +56,8 @@ def _open_pooled(db_path: str) -> sqlite3.Connection:
             pool.pop(db_path, None)
             try:
                 sqlite3.Connection.close(con)
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as e:
+                log.debug("Stale pooled connection close failed: %r", e)
     con = sqlite3.connect(db_path, timeout=30.0, factory=_PooledConnection)
     try:
         con.execute("PRAGMA journal_mode=WAL;")

@@ -1,6 +1,9 @@
+import logging
 import os
 import time
 import sqlite3
+
+log = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WELCOME_VERIFY_DB = os.path.abspath(
@@ -15,8 +18,8 @@ def _connect():
         con.execute("PRAGMA journal_mode=WAL;")
         con.execute("PRAGMA synchronous=NORMAL;")
         con.execute("PRAGMA busy_timeout=30000;")
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as e:
+        log.warning("Failed to set PRAGMA for %s: %r", WELCOME_VERIFY_DB, e)
     return con
 
 
@@ -144,8 +147,8 @@ def save_welcome_chats(enabled_chats: set[int]):
     except Exception:
         try:
             con.execute("ROLLBACK")
-        except Exception:
-            pass
+        except sqlite3.Error as e:
+            log.debug("welcome_chats rollback failed: %r", e)
         raise
     finally:
         con.close()

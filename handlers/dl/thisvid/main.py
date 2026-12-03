@@ -1,29 +1,26 @@
+import asyncio
+import logging
 import os
 import re
-import time
-import uuid
 import shutil
-import logging
-import asyncio
+import uuid
 from urllib.parse import urlparse
 
-from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
-from handlers.dl.proc import spawn_process, DEVNULL
-from .constants import THISVID_HOSTS, UA, THISVID_REFERER
+from curl_cffi import requests as curl_requests
+from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
+from handlers.dl.progress import edit_status
+from handlers.dl.utils import FileSizeLimitExceeded, TTLProbeCache, extract_mp3_ffmpeg, sanitize_filename
+
+from . import extractor
+from .constants import THISVID_REFERER, UA
 
 log = logging.getLogger(__name__)
 
-_VARIANT_CACHE: dict = {}
-_CACHE_TTL = 300.0
+_VARIANT_CACHE = TTLProbeCache(300.0)
 
 _VIDEO_PATH_RE = re.compile(r"^/(?:videos|embed)/[A-Za-z0-9_-]+/?$")
 _PLAYLIST_VIDEO_PATH_RE = re.compile(r"^/playlist/\d+/video/[A-Za-z0-9_-]+/?$")
 
-def _import_extractor():
-    from . import extractor
-
-    return extractor
 
 def is_thisvid_url(url: str) -> bool:
     parsed = urlparse((url or "").strip())
@@ -33,46 +30,23 @@ def is_thisvid_url(url: str) -> bool:
     if not host or not any(host == h or host.endswith("." + h) for h in ("thisvid.com",)):
         return False
     path = parsed.path or ""
-    if _VIDEO_PATH_RE.match(path):
-        return True
-    if _PLAYLIST_VIDEO_PATH_RE.match(path):
-        return True
-    return False
+    return bool(_VIDEO_PATH_RE.match(path) or _PLAYLIST_VIDEO_PATH_RE.match(path))
 
-def _prune_cache():
-    now = time.time()
-    for key in [k for k, v in list(_VARIANT_CACHE.items()) if now - v.get("ts", 0) > _CACHE_TTL]:
-        _VARIANT_CACHE.pop(key, None)
-
-def cache_probe(post_url: str, probe: dict) -> None:
-    _prune_cache()
-    _VARIANT_CACHE[(post_url or "").strip()] = {"ts": time.time(), "probe": probe}
-
-def peek_probe(post_url: str) -> dict | None:
-    item = _VARIANT_CACHE.get((post_url or "").strip())
-    if not item:
-        return None
-    if time.time() - item.get("ts", 0) > _CACHE_TTL:
-        _VARIANT_CACHE.pop((post_url or "").strip(), None)
-        return None
-    return item.get("probe")
 
 def probe_thisvid(raw_url: str) -> dict:
     url = (raw_url or "").strip()
-    cached = peek_probe(url)
+    cached = _VARIANT_CACHE.get(url)
     if cached:
         return cached
-    ext = _import_extractor()
-    data = ext.scrape_post(url)
-    cache_probe(url, data)
+    data = extractor.scrape_post(url)
+    _VARIANT_CACHE.set(url, data)
     return data
+
 
 def _download_thumb(thumb_url: str, out_path: str) -> str | None:
     if not thumb_url:
         return None
     try:
-        from curl_cffi import requests as curl_requests
-
         r = curl_requests.get(
             thumb_url,
             headers={"User-Agent": UA, "Referer": THISVID_REFERER},
@@ -86,6 +60,7 @@ def _download_thumb(thumb_url: str, out_path: str) -> str | None:
     except Exception as e:
         log.debug("ThisVid thumb fetch failed | err=%r", e)
     return None
+
 
 async def thisvid_download(
     raw_url: str,
@@ -103,13 +78,12 @@ async def thisvid_download(
     engine: str | None = None,
 ):
     del has_audio, known_size, user_id, chat_type, strict_adult, engine
-    ext = _import_extractor()
     url = (raw_url or "").strip()
 
-    probe = peek_probe(url)
+    probe = _VARIANT_CACHE.get(url)
     if not probe:
-        probe = await asyncio.to_thread(ext.scrape_post, url)
-        cache_probe(url, probe)
+        probe = await asyncio.to_thread(extractor.scrape_post, url)
+        _VARIANT_CACHE.set(url, probe)
 
     title = probe.get("title") or "ThisVid Video"
     variants = probe.get("variants") or []
@@ -137,8 +111,6 @@ async def thisvid_download(
     try:
         notify = bool(status_msg_id)
         if notify and not metadata_ready:
-            from handlers.dl.progress import edit_status
-
             await edit_status(
                 bot,
                 chat_id,
@@ -147,7 +119,7 @@ async def thisvid_download(
                 label="ThisVid",
             )
 
-        res = await ext.download_video(
+        res = await extractor.download_video(
             url=url,
             format_id=target_var["format_id"],
             out_path=temp_video,
@@ -156,29 +128,14 @@ async def thisvid_download(
             status_msg_id=status_msg_id,
             title=title,
             notify=notify,
-            variants=variants,
         )
 
         final_path = res["path"]
+        file_prefix = uuid.uuid4().hex[:10]
 
         if fmt_key == "mp3":
-            mp3_path = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp3")
-            ffmpeg_cmd = [
-                "ffmpeg",
-                "-y",
-                "-i",
-                final_path,
-                "-vn",
-                "-c:a",
-                "libmp3lame",
-                "-q:a",
-                "2",
-                mp3_path,
-            ]
-            proc = await spawn_process(*ffmpeg_cmd, stdout=DEVNULL, stderr=DEVNULL)
-            await proc.wait()
-            if proc.returncode != 0 or not os.path.exists(mp3_path):
-                raise RuntimeError("Failed to extract MP3 audio from video.")
+            mp3_path = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp3")
+            await extract_mp3_ffmpeg(final_path, mp3_path)
             thumb_path = None
             raw_thumb = probe.get("thumbnail")
             if raw_thumb:
@@ -192,7 +149,7 @@ async def thisvid_download(
                 "artist": "ThisVid",
             }
 
-        out_video = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.mp4")
+        out_video = os.path.join(TMP_DIR, f"{file_prefix}_{sanitize_filename(title, 80)}.mp4")
         shutil.move(final_path, out_video)
         height = int(target_var.get("height") or 0)
         width = 1920 if height >= 1080 else 1280 if height >= 720 else 854 if height >= 480 else 426

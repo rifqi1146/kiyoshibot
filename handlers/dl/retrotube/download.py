@@ -9,7 +9,7 @@ from curl_cffi import requests as curl_requests
 
 from handlers.dl.constants import MAX_TG_SIZE
 from handlers.dl.progress import PROGRESS_LOG_INTERVAL, TransferStats, render_progress_text
-from handlers.dl.utils import FileSizeLimitExceeded
+from handlers.dl.utils import FileSizeLimitExceeded, extract_mp3_ffmpeg_sync
 from .constants import (
     UA,
     _HTTP_TIMEOUT,
@@ -242,15 +242,7 @@ def _concat(segment_files: list, out_path: str, work_dir: str, audio_only: bool 
 
 
 def _extract_audio(src_path: str, out_path: str) -> str:
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src_path, "-vn", "-acodec", "libmp3lame", "-q:a", "2", out_path]
-    try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=_FFMPEG_TIMEOUT)
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"ffmpeg timeout setelah {_FFMPEG_TIMEOUT}s") from e
-    if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
-        raise RuntimeError(f"ffmpeg failed: {(res.stderr or '').strip()[-400:]}")
-    return out_path
-
+    return extract_mp3_ffmpeg_sync(src_path, out_path, timeout=_FFMPEG_TIMEOUT, error_msg="ffmpeg failed")
 
 def _download_direct(url: str, referer: str, out_path: str) -> int:
     h = {"User-Agent": UA, "Referer": referer}
@@ -301,8 +293,13 @@ def _download_direct(url: str, referer: str, out_path: str) -> int:
         except OSError:
             pass
         raise
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
     if total <= 0:
-        raise RuntimeError(f"Failed to download file (empty)")
+        raise RuntimeError("Failed to download file (empty)")
     return total
 
 
@@ -361,6 +358,11 @@ def _download_gdrive(gid: str, out_path: str) -> int:
         except OSError:
             pass
         raise
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
     if total <= 0:
         raise RuntimeError("Google Drive mengembalikan file kosong")
     return total

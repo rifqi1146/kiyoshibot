@@ -1,9 +1,9 @@
-
+import math
 import os
 import sys
-import time
 import tempfile
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -63,8 +63,8 @@ def make_paid_invoice(user_id: int, amount: int, base: int, bonus: int, total: i
 
 section("Preset packages")
 EXPECTED_PRESETS = {
-    3000:  (300000, 0, 300000, 7),
-    5000:  (500000, 10000, 510000, 10),
+    3000: (300000, 0, 300000, 7),
+    5000: (500000, 10000, 510000, 10),
     10000: (1000000, 50000, 1050000, 14),
     20000: (2000000, 120000, 2120000, 21),
     30000: (3000000, 300000, 3300000, 30),
@@ -116,12 +116,10 @@ check("preset DOES get bonus (Rp5000)", bill.calculate_preset_package(5000)["bon
 
 
 section("Gateway fee gross-up (2%)")
-import math as _math
-
 for base_rp in (3000, 5000, 10000, 20000, 30000, 7000, 15000, 200000):
     gross, fee = bill.calculate_gross_amount(base_rp, 200)
-    net_floor = gross - _math.floor(gross * 0.02)
-    net_ceil = gross - _math.ceil(gross * 0.02)
+    net_floor = gross - math.floor(gross * 0.02)
+    net_ceil = gross - math.ceil(gross * 0.02)
     check(f"gross-up Rp{base_rp}: net >= target (floor & ceil)",
           net_floor >= base_rp and net_ceil >= base_rp,
           f"gross={gross} net_f={net_floor} net_c={net_ceil}")
@@ -138,8 +136,8 @@ check("gross-up target 0 -> (0,0)", bill.calculate_gross_amount(0) == (0, 0))
 
 ok_all = True
 for base_rp in range(3000, 30001, 137):
-    gross, fee = bill.calculate_gross_amount(base_rp, 200)
-    if gross - _math.ceil(gross * 0.02) < base_rp:
+    gross, _ = bill.calculate_gross_amount(base_rp, 200)
+    if gross - math.ceil(gross * 0.02) < base_rp:
         ok_all = False
         break
 check("owner never loses money across range Rp3000..Rp30000", ok_all)
@@ -226,10 +224,10 @@ for i, days in enumerate((7, 10, 14)):
 bal = bill.get_user_balance(uid)
 check("three purchases -> three lots", len(bal["active_lots"]) == 3, str(len(bal["active_lots"])))
 check("three purchases -> 90000 credit total", bal["available_credits"] == 90000)
-expiries = sorted(l["expires_at"] for l in bal["active_lots"])
+expiries = sorted(lot["expires_at"] for lot in bal["active_lots"])
 check("each lot has its own distinct expiry", len(set(round(e) for e in expiries)) == 3)
 check("lots ordered soonest-expiry first",
-      [l["expires_at"] for l in bal["active_lots"]] == sorted(l["expires_at"] for l in bal["active_lots"]))
+      [lot["expires_at"] for lot in bal["active_lots"]] == sorted(lot["expires_at"] for lot in bal["active_lots"]))
 
 
 section("FEFO consumption order")
@@ -247,7 +245,7 @@ for sid, days, credits in (("A", 7, 1000), ("B", 30, 5000)):
 bill.settle_usage(user_id=uid, chat_id=uid, reservation_id=None,
                   prompt_tokens=800, completion_tokens=0, model="deepseek-v4-flash")
 bal = bill.get_user_balance(uid)
-lots = {l["invoice_short_id"]: l for l in bal["active_lots"]}
+lots = {lot["invoice_short_id"]: lot for lot in bal["active_lots"]}
 check("FEFO: soonest-expiring lot consumed first",
       lots.get("A", {}).get("credit_remaining") == 200,
       str({k: v["credit_remaining"] for k, v in lots.items()}))
@@ -558,8 +556,8 @@ check("owner finds their own active invoice",
 
 section("Admin grant & audit")
 fresh_db()
-lot_id = bill.admin_grant_credit(admin_id=42, target_user_id=2002, credits=5000,
-                                 duration_days=7, reason="test grant")
+bill.admin_grant_credit(admin_id=42, target_user_id=2002, credits=5000,
+                        duration_days=7, reason="test grant")
 bal = bill.get_user_balance(2002)
 check("admin grant issues credit", bal["available_credits"] == 5000)
 with bill.db_session(bill.DB_PATH) as con:

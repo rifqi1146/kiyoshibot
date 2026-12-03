@@ -1,9 +1,12 @@
+import json
+import logging
 import os
 import sqlite3
 import time
 
-DB_PATH = "data/vps.sqlite3"
+log = logging.getLogger(__name__)
 
+DB_PATH = "data/vps.sqlite3"
 DEFAULT_PRICING = {
     "1g": {"price_30d": 25000, "price_14d": 15000, "price_7d": 10000},
     "2g": {"price_30d": 35000, "price_14d": 21000, "price_7d": 14000},
@@ -26,7 +29,7 @@ def normalize_tier(tier_id: str | None) -> str:
 
 def _db():
     os.makedirs("data", exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=30.0)
     con.execute("PRAGMA journal_mode=WAL;")
     con.execute("PRAGMA synchronous=NORMAL;")
     con.execute("PRAGMA busy_timeout=30000;")
@@ -94,9 +97,6 @@ def init_db():
             "SELECT 1 FROM pragma_table_info('vps_invoices') WHERE name = 'has_photo'"
         ).fetchone() is None:
             con.execute("ALTER TABLE vps_invoices ADD COLUMN has_photo INTEGER NOT NULL DEFAULT 1")
-        con.execute(
-            "SELECT 1 FROM pragma_table_info('vps_invoices') WHERE name = 'region'"
-        )
         if con.execute(
             "SELECT 1 FROM pragma_table_info('vps_invoices') WHERE name = 'region'"
         ).fetchone() is None:
@@ -725,8 +725,6 @@ def save_region_cache(
     available: bool = True,
     last_error: str | None = None,
 ):
-    import json
-
     con = _db()
     try:
         con.execute(
@@ -756,8 +754,6 @@ def save_region_cache(
 
 
 def get_region_cache(region: str) -> dict | None:
-    import json
-
     con = _db()
     try:
         r = con.execute("SELECT * FROM vps_regions WHERE region = ?", (region,)).fetchone()
@@ -767,12 +763,14 @@ def get_region_cache(region: str) -> dict | None:
         raw = d.get("subnet_ids")
         try:
             d["subnet_ids"] = json.loads(raw) if raw else []
-        except Exception:
+        except (ValueError, TypeError) as e:
+            log.debug("Invalid subnet_ids JSON for region %s: %r", region, e)
             d["subnet_ids"] = []
         raw_amis = d.get("ami_cache")
         try:
             d["amis"] = json.loads(raw_amis) if raw_amis else {}
-        except Exception:
+        except (ValueError, TypeError) as e:
+            log.debug("Invalid ami_cache JSON for region %s: %r", region, e)
             d["amis"] = {}
         return d
     finally:
@@ -780,8 +778,6 @@ def get_region_cache(region: str) -> dict | None:
 
 
 def set_region_ami(region: str, os_id: str, ami_id: str):
-    import json
-
     con = _db()
     try:
         r = con.execute("SELECT ami_cache FROM vps_regions WHERE region = ?", (region,)).fetchone()
@@ -789,7 +785,8 @@ def set_region_ami(region: str, os_id: str, ami_id: str):
         if r and r["ami_cache"]:
             try:
                 amis = json.loads(r["ami_cache"])
-            except Exception:
+            except (ValueError, TypeError) as e:
+                log.debug("Invalid ami_cache JSON for region %s: %r", region, e)
                 amis = {}
         amis[os_id] = ami_id
         if r:
@@ -811,11 +808,10 @@ def set_region_ami(region: str, os_id: str, ami_id: str):
 
 
 def _row_to_account(row) -> dict:
-    import json as _json
-
     try:
-        regions = _json.loads(row["regions"] or "[]")
-    except Exception:
+        regions = json.loads(row["regions"] or "[]")
+    except (ValueError, TypeError) as e:
+        log.debug("Invalid regions JSON for account %s: %r", row["name"], e)
         regions = []
     return {
         "name": row["name"],
@@ -867,8 +863,6 @@ def upsert_account(
     session_token: str = "",
     allow_default_regions: bool = False,
 ) -> dict:
-    import json as _json
-
     init_db()
     key = str(name).strip().lower()
     if not key:
@@ -901,7 +895,7 @@ def upsert_account(
                 access_key_id,
                 secret_access_key,
                 session_token or "",
-                _json.dumps(clean_regions),
+                json.dumps(clean_regions),
                 int(priority),
                 1 if (existing or {}).get("enabled", True) else 0,
                 1 if allow_default_regions else 0,
@@ -941,15 +935,13 @@ def set_account_enabled(name: str, enabled: bool) -> bool:
 
 
 def set_account_regions(name: str, regions: list[str]) -> bool:
-    import json as _json
-
     init_db()
     clean = sorted({str(r).strip().lower() for r in (regions or []) if str(r).strip()})
     con = _db()
     try:
         cur = con.execute(
             "UPDATE vps_accounts SET regions = ?, updated_at = ? WHERE name = ?",
-            (_json.dumps(clean), time.time(), str(name).strip().lower()),
+            (json.dumps(clean), time.time(), str(name).strip().lower()),
         )
         con.commit()
         return (cur.rowcount or 0) > 0
@@ -958,8 +950,6 @@ def set_account_regions(name: str, regions: list[str]) -> bool:
 
 
 def get_region_pref(region: str) -> list[str]:
-    import json as _json
-
     init_db()
     con = _db()
     try:
@@ -969,16 +959,15 @@ def get_region_pref(region: str) -> list[str]:
         if not row:
             return []
         try:
-            return [str(x) for x in _json.loads(row["chain"] or "[]")]
-        except Exception:
+            return [str(x) for x in json.loads(row["chain"] or "[]")]
+        except (ValueError, TypeError) as e:
+            log.debug("Invalid region pref JSON for %s: %r", region, e)
             return []
     finally:
         con.close()
 
 
 def set_region_pref(region: str, chain: list[str]) -> None:
-    import json as _json
-
     init_db()
     con = _db()
     try:
@@ -989,7 +978,7 @@ def set_region_pref(region: str, chain: list[str]) -> None:
             """,
             (
                 str(region).strip().lower(),
-                _json.dumps([str(x).strip().lower() for x in chain if str(x).strip()]),
+                json.dumps([str(x).strip().lower() for x in chain if str(x).strip()]),
                 time.time(),
             ),
         )
@@ -1028,14 +1017,17 @@ STOCK_SETTING_KEY = "stock_enabled"
 
 _STOCK_FALSE_VALUES = frozenset({"0", "false", "off", "no", "disabled", "disable"})
 
+
 def stock_enabled() -> bool:
     raw = get_setting(STOCK_SETTING_KEY)
     if raw is None:
         return True
     return str(raw).strip().lower() not in _STOCK_FALSE_VALUES
 
+
 def set_stock_enabled(enabled: bool) -> None:
     set_setting(STOCK_SETTING_KEY, "1" if enabled else "0")
+
 
 def add_firewall_rule(
     vps_id: str,

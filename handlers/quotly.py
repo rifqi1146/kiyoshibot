@@ -1,8 +1,6 @@
 import io
 import os
 import re
-import time
-import asyncio
 import aiohttp
 import logging
 from telegram import Update
@@ -618,68 +616,34 @@ async def _generate_quote(session, bot_token: str, payload: dict, output_format:
         return await resp.read()
 
 
-async def _quote_base(update: Update, context: ContextTypes.DEFAULT_TYPE, quote_type: str, output_format: str):
-    msg = update.effective_message
-    if not msg:
-        return
-
-    if not QUOTE_API_URI:
-        return await msg.reply_text("⚠️ Quote API is not configured.")
-
+def _resolve_quote_target(msg):
     target = msg.reply_to_message
     if target:
         buf = recent_messages.get_window(msg.chat_id, target.message_id, count=1)
         if buf and buf[0].message_id == target.message_id and buf[0].reply_to_message:
-            target = buf[0]
-    else:
-        buf = recent_messages.get_window(msg.chat_id, msg.message_id, count=10)
-        candidates = [m for m in buf if getattr(m, "message_id", None) != msg.message_id]
-        if candidates:
-            target = candidates[-1]
-        else:
-            return await msg.reply_text("❌ Reply to the message you want to quote.")
+            return buf[0]
+        return target
+    buf = recent_messages.get_window(msg.chat_id, msg.message_id, count=10)
+    candidates = [m for m in buf if getattr(m, "message_id", None) != msg.message_id]
+    return candidates[-1] if candidates else None
 
-    raw_cmd = ""
-    text = (msg.text or "").strip()
-    if text.startswith("/"):
-        first_word = text.split()[0][1:]
-        raw_cmd = first_word.split("@")[0].lower()
 
-    count, backwards, include_reply, color_arg = parse_quote_args(raw_cmd, context.args or [])
-    background_color = _pick_color(color_arg)
-
-    recent_messages.remember(msg.chat_id, target)
-    recent_messages.remember(msg.chat_id, msg)
-
-    messages = _resolve_source_messages(
-        msg.chat_id, target, count,
-        backwards=backwards,
-        cmd_msg_id=msg.message_id,
-    )
-    if not messages:
-        return await msg.reply_text("❌ Message not found.")
-
+async def _build_quote_messages(messages: list, chat_id: int, include_reply: bool) -> list[dict]:
     api_messages = []
     for item in messages:
         text, entities = _get_message_text_and_entities(item)
-        sender = _get_sender_obj(item)
-        from_payload = _build_from_payload(sender)
-
-        sender_id = int(from_payload.get("id") or 0)
-
+        from_payload = _build_from_payload(_get_sender_obj(item))
         msg_payload = {
-            "chatId": sender_id,
+            "chatId": int(from_payload.get("id") or 0),
             "avatar": True,
             "from": from_payload,
             "text": text or "",
             "entities": _entities_to_quote(entities),
         }
-
         if include_reply:
-            reply_data = await _reply_payload_with_fallback(item, msg.chat_id)
+            reply_data = await _reply_payload_with_fallback(item, chat_id)
             if reply_data:
                 msg_payload["replyMessage"] = reply_data
-
         media_list, media_type, duration = _extract_media_list(item)
         if media_list:
             msg_payload["media"] = media_list
@@ -687,18 +651,15 @@ async def _quote_base(update: Update, context: ContextTypes.DEFAULT_TYPE, quote_
                 msg_payload["mediaType"] = media_type
             if duration is not None:
                 msg_payload["mediaDuration"] = duration
-
         voice = _extract_voice(item)
         if voice:
             msg_payload["voice"] = voice
-
         doc = getattr(item, "document", None)
         if doc and not media_list:
             msg_payload["document"] = {
                 "file_name": getattr(doc, "file_name", "File"),
                 "file_size": getattr(doc, "file_size", 0),
             }
-
         audio = getattr(item, "audio", None)
         if audio:
             audio_obj = {
@@ -710,20 +671,46 @@ async def _quote_base(update: Update, context: ContextTypes.DEFAULT_TYPE, quote_
             if thumb:
                 audio_obj["thumb"] = thumb.file_id
             msg_payload["audio"] = audio_obj
-
         api_messages.append(msg_payload)
-
-    valid_messages = [
+    return [
         m for m in api_messages
         if m.get("text") or m.get("media") or m.get("voice") or m.get("document") or m.get("audio")
     ]
+
+
+async def _quote_base(update: Update, context: ContextTypes.DEFAULT_TYPE, quote_type: str, output_format: str):
+    msg = update.effective_message
+    if not msg:
+        return
+    if not QUOTE_API_URI:
+        return await msg.reply_text("⚠️ Quote API is not configured.")
+
+    target = _resolve_quote_target(msg)
+    if not target:
+        return await msg.reply_text("❌ Reply to the message you want to quote.")
+
+    raw_cmd = ""
+    text = (msg.text or "").strip()
+    if text.startswith("/"):
+        raw_cmd = text.split()[0][1:].split("@")[0].lower()
+
+    count, backwards, include_reply, color_arg = parse_quote_args(raw_cmd, context.args or [])
+    background_color = _pick_color(color_arg)
+
+    recent_messages.remember(msg.chat_id, target)
+    recent_messages.remember(msg.chat_id, msg)
+
+    messages = _resolve_source_messages(
+        msg.chat_id, target, count, backwards=backwards, cmd_msg_id=msg.message_id,
+    )
+    if not messages:
+        return await msg.reply_text("❌ Message not found.")
+
+    valid_messages = await _build_quote_messages(messages, msg.chat_id, include_reply)
     if not valid_messages:
         return await msg.reply_text("❌ No content available to quote.")
 
-    kwargs = {}
-    if getattr(msg, "message_thread_id", None):
-        kwargs["message_thread_id"] = msg.message_thread_id
-
+    kwargs = {"message_thread_id": msg.message_thread_id} if getattr(msg, "message_thread_id", None) else {}
     try:
         async with aiohttp.ClientSession() as session:
             payload = {
@@ -736,28 +723,17 @@ async def _quote_base(update: Update, context: ContextTypes.DEFAULT_TYPE, quote_
                 "emojiBrand": "apple",
                 "messages": valid_messages,
             }
-
             image_bytes = await _generate_quote(session, context.bot.token, payload, output_format)
-
+            media = io.BytesIO(image_bytes)
+            media.name = f"quote.{output_format}"
             if quote_type == "quote":
-                sticker = io.BytesIO(image_bytes)
-                sticker.name = f"quote.{output_format}"
                 await context.bot.send_sticker(
-                    chat_id=msg.chat_id,
-                    sticker=sticker,
-                    reply_to_message_id=target.message_id,
-                    **kwargs,
+                    chat_id=msg.chat_id, sticker=media, reply_to_message_id=target.message_id, **kwargs,
                 )
             else:
-                photo = io.BytesIO(image_bytes)
-                photo.name = f"quote.{output_format}"
                 await context.bot.send_photo(
-                    chat_id=msg.chat_id,
-                    photo=photo,
-                    reply_to_message_id=target.message_id,
-                    **kwargs,
+                    chat_id=msg.chat_id, photo=media, reply_to_message_id=target.message_id, **kwargs,
                 )
-
     except Exception as e:
         log.error("Quote generation failed: %s", e, exc_info=True)
         await msg.reply_text(f"❌ Failed to create quote: {e}")

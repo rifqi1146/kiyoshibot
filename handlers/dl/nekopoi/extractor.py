@@ -1,30 +1,22 @@
+import asyncio
+import html as html_mod
+import logging
 import os
 import re
+import shutil
+import subprocess
 import time
-import html as html_mod
-import asyncio
-import logging
-from urllib.parse import urljoin, urlsplit, urlparse
-
-from curl_cffi import requests as curl_requests
-from curl_cffi import CurlOpt
+from urllib.parse import quote as _quote, urljoin, urlparse, urlsplit
 
 from bs4 import BeautifulSoup
-
-from handlers.dl.utils import sanitize_filename, progress_bar, format_size, format_speed, format_eta, FileSizeLimitExceeded
+from curl_cffi import CurlOpt, requests as curl_requests
+from handlers.dl.aria2 import download_aria2
 from handlers.dl.constants import MAX_TG_SIZE
+from handlers.dl.progress import PROGRESS_LOG_INTERVAL, TransferStats, render_progress_text
+from handlers.dl.remux import download_hls_aes_ffmpeg
 from handlers.dl.retrotube.packer import _PACKER_RE, _unpack_eval
+from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
 from utils import scrapling_browser as _sb
-from handlers.dl.progress import (
-    render_progress_text,
-    edit_status,
-    log_progress,
-    log_done,
-    TransferStats,
-    PROGRESS_EDIT_INTERVAL,
-    PROGRESS_LOG_INTERVAL,
-)
-
 from .constants import (
     UA,
     _HTTP_TIMEOUT,
@@ -211,8 +203,6 @@ def _probe_range_size(url: str, headers: dict) -> int:
 
 
 async def download_direct_mp4(url: str, out_path: str, bot, chat_id, status_msg_id, title: str, label: str, headers: dict, total_size: int = 0):
-    from handlers.dl.aria2 import download_aria2
-
     if total_size <= 0:
         total_size = _probe_range_size(url, headers)
 
@@ -260,17 +250,17 @@ async def download_direct_mp4(url: str, out_path: str, bot, chat_id, status_msg_
     stats = TransferStats(total)
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 256):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                stats.sample(stats.downloaded + len(chunk))
-                if stats.downloaded > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
-        resp.close()
-
+        try:
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    stats.sample(stats.downloaded + len(chunk))
+                    if stats.downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            resp.close()
     if status_msg_id:
         await stats.emit(
             bot=bot, chat_id=chat_id, status_msg_id=status_msg_id,
@@ -322,50 +312,49 @@ def embed_origin(emb_url: str) -> str:
 def _bypass_ouo_form(url: str) -> str | None:
     tempurl = url.replace("ouo.press", "ouo.io")
     p = urlparse(tempurl)
-    oid = tempurl.split('/')[-1]
+    oid = tempurl.split("/")[-1]
 
-    sess = curl_requests.Session(impersonate="chrome")
     headers = {
         "User-Agent": UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.5",
     }
 
-    try:
-        res = sess.get(tempurl, headers=headers, timeout=15)
-        next_url = f"{p.scheme}://{p.hostname}/go/{oid}"
+    with curl_requests.Session(impersonate="chrome") as sess:
+        try:
+            res = sess.get(tempurl, headers=headers, timeout=15)
+            next_url = f"{p.scheme}://{p.hostname}/go/{oid}"
 
-        for _ in range(3):
-            if res.headers.get("Location"):
-                return res.headers.get("Location")
+            for _ in range(3):
+                if res.headers.get("Location"):
+                    return res.headers.get("Location")
 
-            soup = BeautifulSoup(res.content, "html.parser")
-            form = soup.form
-            if not form:
-                break
+                soup = BeautifulSoup(res.content, "html.parser")
+                form = soup.form
+                if not form:
+                    break
 
-            inputs = form.find_all("input", {"name": re.compile(r"token$")})
-            data = {inp.get("name"): inp.get("value") for inp in inputs}
-            data["x-token"] = ""
+                inputs = form.find_all("input", {"name": re.compile(r"token$")})
+                data = {inp.get("name"): inp.get("value") for inp in inputs}
+                data["x-token"] = ""
 
-            post_headers = headers.copy()
-            post_headers["content-type"] = "application/x-www-form-urlencoded"
-            post_headers["Referer"] = tempurl
+                post_headers = headers.copy()
+                post_headers["content-type"] = "application/x-www-form-urlencoded"
+                post_headers["Referer"] = tempurl
 
-            res = sess.post(
-                next_url,
-                data=data,
-                headers=post_headers,
-                allow_redirects=False,
-                timeout=15
-            )
-            next_url = f"{p.scheme}://{p.hostname}/xreallcygo/{oid}"
+                res = sess.post(
+                    next_url,
+                    data=data,
+                    headers=post_headers,
+                    allow_redirects=False,
+                    timeout=15,
+                )
+                next_url = f"{p.scheme}://{p.hostname}/xreallcygo/{oid}"
 
-        return res.headers.get("Location")
-    except Exception as e:
-        log.debug("ouo.io bypass (form) failed %s : %s", url, e)
-        return None
-
+            return res.headers.get("Location")
+        except Exception as e:
+            log.debug("ouo.io bypass (form) failed %s : %s", url, e)
+            return None
 
 def _bypass_ouo_stealth(url: str, timeout_ms: int = OUO_BUDGET_MS) -> str | None:
     start_host = (urlsplit(url).hostname or "").lower()
@@ -392,13 +381,19 @@ def _bypass_ouo_stealth(url: str, timeout_ms: int = OUO_BUDGET_MS) -> str | None
         except Exception:
             tok = ""
         try:
+            has_ts = page.evaluate(
+                "() => !!document.querySelector('[name=cf-turnstile-response], .cf-turnstile')"
+            )
+        except Exception:
+            has_ts = False
+        try:
             ifr = page.locator('iframe[src*="challenges.cloudflare.com"]').count()
         except Exception:
             ifr = 1
         btn = page.locator("#btn-main")
         if not btn.count():
             return False
-        if tok or ifr == 0:
+        if tok or (ifr == 0 and not has_ts):
             cls = btn.first.get_attribute("class") or ""
             return not btn.first.is_disabled() and "disabled" not in cls
         return False
@@ -459,7 +454,7 @@ def _bypass_ouo_stealth(url: str, timeout_ms: int = OUO_BUDGET_MS) -> str | None
     return result["url"]
 
 
-def bypass_ouo(url: str, retries: int = 0) -> str | None:
+def bypass_ouo(url: str, retries: int = 1) -> str | None:
     host = (urlsplit(url).hostname or "").lower()
     if not (host.endswith("ouo.io") or host.endswith("ouo.press")):
         log.debug("bypass_ouo called for a non-ouo host (%s) -> rejected", url)
@@ -482,16 +477,6 @@ def bypass_ouo(url: str, retries: int = 0) -> str | None:
     else:
         log.debug("ouo.io bypass failed | %s", url)
     return target
-
-
-def _is_pixeldrain(url: str) -> bool:
-    h = (urlsplit(url).hostname or "").lower()
-    return h == "pixeldrain.com" or h.endswith(".pixeldrain.com")
-
-
-def _is_mp4upload(url: str) -> bool:
-    h = (urlsplit(url).hostname or "").lower()
-    return h == "mp4upload.com" or h.endswith(".mp4upload.com")
 
 
 _SHORTENER_HOSTS = ("ouo.io", "ouo.press", "ouo.cx", "ouo.com", "linkpoi.me")
@@ -595,8 +580,6 @@ def resolve_shortener(url: str) -> str | None:
 
 
 def mp4upload_to_direct_cdn(mp4upload_page_url: str) -> tuple[str | None, int]:
-    from urllib.parse import quote as _quote
-
     BASE = "https://www.mp4upload.com"
     H = {
         "User-Agent": UA,
@@ -1023,39 +1006,6 @@ def _progress_text(title: str, done_seg: int, total_seg: int, done_bytes: int,
     )
 
 
-def _render_progress_log(kind: str, title: str, downloaded: int, total: int,
-                         speed_bps: float, avg_bps: float, eta_seconds: float | None) -> None:
-    try:
-        downloaded = max(int(downloaded or 0), 0)
-    except (TypeError, ValueError):
-        downloaded = 0
-    try:
-        total = max(int(total or 0), 0)
-    except (TypeError, ValueError):
-        total = 0
-    pct = (downloaded * 100.0 / total) if total > 0 else 0.0
-    size_part = (
-        f"{format_size(downloaded)}/{format_size(total)}"
-        if total > 0
-        else f"{format_size(downloaded)} downloaded"
-    )
-    eta_part = (
-        f" eta={format_eta(eta_seconds)}"
-        if (eta_seconds is not None and eta_seconds >= 0 and total > 0)
-        else ""
-    )
-    log.info(
-        "%s progress | title=%s %.1f%% %s speed=%s avg_speed=%s%s",
-        kind,
-        sanitize_filename(title, 40),
-        pct,
-        size_part,
-        format_speed(speed_bps),
-        format_speed(avg_bps),
-        eta_part,
-    )
-
-
 async def _download_segments(
     seg_urls: list,
     work_dir: str,
@@ -1141,22 +1091,9 @@ async def _download_segments(
 
 
 def _run_ffmpeg(cmd: list) -> None:
-    import subprocess
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=FFMPEG_TIMEOUT)
     if res.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {(res.stderr or '').strip()[-400:]}")
-
-
-def _cleanup_segments(work_dir: str, count: int, concat_path: str):
-    try:
-        for i in range(count):
-            p = os.path.join(work_dir, f"seg_{i:05d}.ts")
-            if os.path.exists(p):
-                os.remove(p)
-        if os.path.exists(concat_path):
-            os.remove(concat_path)
-    except OSError:
-        pass
 
 
 async def download_variant(
@@ -1175,7 +1112,6 @@ async def download_variant(
         seg_urls = await asyncio.to_thread(list_variant_segments, variant_url, referer)
         if len(seg_urls) == 2 and seg_urls[0] == "__AES_HLS__":
             _dbg("AES-128 detected, delegating to ffmpeg")
-            from handlers.dl.remux import download_hls_aes_ffmpeg
             await download_hls_aes_ffmpeg(variant_url, referer, out_path, user_agent=UA, audio_only=False)
             if not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
                 raise RuntimeError("Failed to assemble Nekopoi video via AES ffmpeg (empty file)")
@@ -1193,58 +1129,7 @@ async def download_variant(
             raise RuntimeError("Failed to assemble Nekopoi video (empty file)")
         return os.path.getsize(out_path)
     finally:
-        import shutil
         shutil.rmtree(seg_dir, ignore_errors=True)
-
-
-async def download_audio(
-    variant_url: str,
-    out_path: str,
-    title: str,
-    label: str = "",
-    referer: str = "",
-    bot=None,
-    chat_id=None,
-    status_msg_id=None,
-) -> int:
-    seg_dir = out_path + ".segs"
-    os.makedirs(seg_dir, exist_ok=True)
-    tmp_ts = out_path + ".src.ts"
-    try:
-        seg_urls = await asyncio.to_thread(list_variant_segments, variant_url, referer)
-        if len(seg_urls) == 2 and seg_urls[0] == "__AES_HLS__":
-            _dbg("AES-128 audio detected, delegating to ffmpeg")
-            from handlers.dl.remux import download_hls_aes_ffmpeg
-            await download_hls_aes_ffmpeg(variant_url, referer, out_path, user_agent=UA, audio_only=True)
-            if not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
-                raise RuntimeError("Failed to create MP3 from Nekopoi via AES ffmpeg")
-            return os.path.getsize(out_path)
-            
-        concat_path, _ = await _download_segments(
-            seg_urls, seg_dir, referer, bot, chat_id, status_msg_id, title, label
-        )
-        await asyncio.to_thread(_run_ffmpeg, [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-f", "concat", "-safe", "0", "-i", concat_path,
-            "-c", "copy", tmp_ts,
-        ])
-        await asyncio.to_thread(_run_ffmpeg, [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-i", tmp_ts, "-vn", "-acodec", "libmp3lame", "-q:a", "2", out_path,
-        ])
-        if not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
-            raise RuntimeError("Failed to create MP3 from Nekopoi")
-        return os.path.getsize(out_path)
-    finally:
-        import shutil
-        if os.path.exists(tmp_ts):
-            try:
-                os.remove(tmp_ts)
-            except OSError:
-                pass
-        shutil.rmtree(seg_dir, ignore_errors=True)
-
-
 def download_thumb(url: str, out_path: str) -> str | None:
     if not url:
         return None

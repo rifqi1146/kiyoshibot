@@ -1,16 +1,14 @@
+import asyncio
+import logging
 import os
 import re
-import shutil
-import logging
-import asyncio
+
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
-
 from handlers.dl.constants import MAX_TG_SIZE
-from handlers.dl.utils import sanitize_filename, FileSizeLimitExceeded
+from handlers.dl.proc import DEVNULL, PIPE, resolve_aria2, spawn_process
 from handlers.dl.progress import TransferStats
-from handlers.dl.proc import spawn_process, DEVNULL, PIPE
-
+from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
 from .constants import UA, HTTP_TIMEOUT, FEMDOMVC_PROGRESS_INTERVAL, FEMDOMVC_ARIA2_CONNS
 
 log = logging.getLogger(__name__)
@@ -47,88 +45,87 @@ def _probe_direct_size(url: str, referer: str, session: curl_requests.Session) -
 
 
 def scrape_post(url: str) -> dict:
-    session = curl_requests.Session(impersonate="chrome", headers={"User-Agent": UA})
-    resp = session.get(url, timeout=HTTP_TIMEOUT)
+    with curl_requests.Session(impersonate="chrome", headers={"User-Agent": UA}) as session:
+        resp = session.get(url, timeout=HTTP_TIMEOUT)
 
-    if resp.status_code == 404:
-        raise FileNotFoundError(f"Video not found (HTTP 404): {url}")
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code} saat mengakses FemdomVC")
+        if resp.status_code == 404:
+            raise FileNotFoundError(f"Video not found (HTTP 404): {url}")
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code} saat mengakses FemdomVC")
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+        soup = BeautifulSoup(resp.text, "html.parser")
 
-    title = ""
-    h1 = soup.find("h1")
-    if h1:
-        title = h1.get_text(strip=True)
-    if not title:
-        og_t = soup.find("meta", property="og:title")
-        if og_t and og_t.get("content"):
-            title = og_t.get("content").strip()
-    if not title and soup.title:
-        title = _TITLE_SUFFIX_RE.sub("", soup.title.get_text(strip=True))
-    title = sanitize_filename(title or "FemdomVC Video", 100)
+        title = ""
+        h1 = soup.find("h1")
+        if h1:
+            title = h1.get_text(strip=True)
+        if not title:
+            og_t = soup.find("meta", property="og:title")
+            if og_t and og_t.get("content"):
+                title = og_t.get("content").strip()
+        if not title and soup.title:
+            title = _TITLE_SUFFIX_RE.sub("", soup.title.get_text(strip=True))
+        title = sanitize_filename(title or "FemdomVC Video", 100)
 
-    duration = 0
-    dur_meta = soup.find("meta", property="video:duration")
-    if dur_meta and dur_meta.get("content"):
+        duration = 0
+        dur_meta = soup.find("meta", property="video:duration")
+        if dur_meta and dur_meta.get("content"):
+            try:
+                duration = int(float(dur_meta.get("content")))
+            except Exception:
+                duration = 0
+
+        w_meta = soup.find("meta", property="og:video:width")
+        h_meta = soup.find("meta", property="og:video:height")
         try:
-            duration = int(float(dur_meta.get("content")))
+            width = int(w_meta.get("content") or 0) if w_meta else 1280
         except Exception:
-            duration = 0
+            width = 1280
+        try:
+            height = int(h_meta.get("content") or 0) if h_meta else 720
+        except Exception:
+            height = 720
 
-    w_meta = soup.find("meta", property="og:video:width")
-    h_meta = soup.find("meta", property="og:video:height")
-    try:
-        width = int(w_meta.get("content") or 0) if w_meta else 1280
-    except Exception:
-        width = 1280
-    try:
-        height = int(h_meta.get("content") or 0) if h_meta else 720
-    except Exception:
-        height = 720
+        thumbnail = ""
+        img_meta = soup.find("meta", property="og:image")
+        if img_meta and img_meta.get("content"):
+            thumbnail = img_meta.get("content").strip()
 
-    thumbnail = ""
-    img_meta = soup.find("meta", property="og:image")
-    if img_meta and img_meta.get("content"):
-        thumbnail = img_meta.get("content").strip()
+        dl_url = ""
+        for a in soup.find_all("a", href=re.compile(r"/get_file/1/.*\.mp4")):
+            href = a.get("href") or ""
+            if "download=true" in href or "download_filename=" in href:
+                dl_url = href
+                break
+            if not dl_url and href.startswith("http"):
+                dl_url = href
 
-    dl_url = ""
-    for a in soup.find_all("a", href=re.compile(r"/get_file/1/.*\.mp4")):
-        href = a.get("href") or ""
-        if "download=true" in href or "download_filename=" in href:
-            dl_url = href
-            break
-        if not dl_url and href.startswith("http"):
-            dl_url = href
+        if not dl_url:
+            m = re.search(
+                r'href=["\'](https?://(?:www\.)?femdomvc\.com/get_file/1/[^"\']+\.mp4[^"\']*)["\']',
+                resp.text,
+                re.I,
+            )
+            if m:
+                dl_url = m.group(1).replace("&amp;", "&")
 
-    if not dl_url:
-        m = re.search(
-            r'href=["\'](https?://(?:www\.)?femdomvc\.com/get_file/1/[^"\']+\.mp4[^"\']*)["\']',
-            resp.text,
-            re.I,
-        )
-        if m:
-            dl_url = m.group(1).replace("&amp;", "&")
+        if not dl_url:
+            raise RuntimeError(
+                "No MP4 download link found on this FemdomVC page. "
+                "Make sure the video is still active and publicly downloadable."
+            )
 
-    if not dl_url:
-        raise RuntimeError(
-            "No MP4 download link found on this FemdomVC page. "
-            "Make sure the video is still active and publicly downloadable."
-        )
+        filesize = _probe_direct_size(dl_url, url, session)
 
-    filesize = _probe_direct_size(dl_url, url, session)
-
-    return {
-        "title": title,
-        "duration": duration,
-        "thumbnail": thumbnail,
-        "width": width,
-        "height": height,
-        "download_url": dl_url,
-        "filesize": filesize,
-    }
-
+        return {
+            "title": title,
+            "duration": duration,
+            "thumbnail": thumbnail,
+            "width": width,
+            "height": height,
+            "download_url": dl_url,
+            "filesize": filesize,
+        }
 
 async def _download_aria2c(
     dl_url: str,
@@ -141,8 +138,7 @@ async def _download_aria2c(
     title: str,
     notify: bool,
 ) -> bool:
-    from handlers.dl.aria2 import _resolve_aria2
-    aria2 = _resolve_aria2()
+    aria2 = resolve_aria2()
     if not aria2:
         return False
 
@@ -162,6 +158,7 @@ async def _download_aria2c(
         f"--header=Referer: {referer}",
         f"--dir={out_dir}",
         f"--out={out_file}",
+        "--",
         dl_url,
     ]
 
@@ -172,17 +169,20 @@ async def _download_aria2c(
     )
 
     stats = TransferStats(total_size)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    timeout = HTTP_TIMEOUT * 12
 
     async def _poll_progress():
         while proc.returncode is None:
+            if (loop.time() - started) > timeout:
+                proc.kill()
+                return
             if os.path.exists(out_path):
                 cur_size = os.path.getsize(out_path)
                 stats.sample(cur_size)
                 if cur_size > MAX_TG_SIZE:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                    proc.kill()
                     raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
                 if notify and status_msg_id:
                     await stats.emit(
@@ -204,7 +204,8 @@ async def _download_aria2c(
         await poll_task
     except asyncio.CancelledError:
         pass
-
+    if (loop.time() - started) > timeout and proc.returncode != 0:
+        raise RuntimeError(f"aria2c timeout after {timeout}s")
     if proc.returncode != 0 or not os.path.exists(out_path):
         err = (stderr_b or b"").decode("utf-8", errors="ignore").strip()
         log.warning("FemdomVC aria2c failed | code=%s err=%s", proc.returncode, err[:200])
@@ -277,7 +278,9 @@ async def download_video(
             timeout=HTTP_TIMEOUT,
         )
         if resp.status_code not in (200, 206):
-            raise RuntimeError(f"HTTP {resp.status_code} saat mengunduh video FemdomVC.")
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP {code} saat mengunduh video FemdomVC.")
         return resp
 
     resp = await asyncio.to_thread(_get)
@@ -297,17 +300,17 @@ async def download_video(
     stats = TransferStats(total)
 
     def _write():
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 256):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                stats.sample(stats.downloaded + len(chunk))
-                if stats.downloaded > MAX_TG_SIZE:
-                    resp.close()
-                    raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
-        resp.close()
-
+        try:
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    stats.sample(stats.downloaded + len(chunk))
+                    if stats.downloaded > MAX_TG_SIZE:
+                        raise FileSizeLimitExceeded("File exceeds 2GB limit. Download canceled.")
+        finally:
+            resp.close()
     if notify and status_msg_id:
         await stats.emit(
             bot=bot,

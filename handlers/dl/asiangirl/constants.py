@@ -11,9 +11,5 @@ SEG_CONCURRENCY = int(os.getenv("ASIANGIRL_SEG_CONCURRENCY", "12"))
 SEG_RETRIES = int(os.getenv("ASIANGIRL_SEG_RETRIES", "3"))
 FFMPEG_TIMEOUT = int(os.getenv("ASIANGIRL_FFMPEG_TIMEOUT", "300"))
 
-ASIANGIRL_HOSTS = ("asiangirl.porn", "www.asiangirl.porn")
-
-CDN_HOST_MARKERS = ("cdnlab.live", "ppp.porn")
-
 PROGRESS_LOG_INTERVAL = float(os.getenv("ASIANGIRL_PROGRESS_LOG_INTERVAL", "2.5"))
 PROGRESS_MAX_INTERVAL = float(os.getenv("ASIANGIRL_PROGRESS_MAX_INTERVAL", "30.0"))

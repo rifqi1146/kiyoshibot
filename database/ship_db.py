@@ -1,5 +1,9 @@
+import logging
+import sqlite3
 import time
 from database.db import db_session
+
+log = logging.getLogger(__name__)
 
 SHIP_DB = "data/ship.sqlite3"
 _INIT_DONE = False
@@ -81,7 +85,8 @@ def _ship_state_has_updated_at(con) -> bool:
         cur = con.execute("PRAGMA table_info(ship_state)")
         cols = {row[1] for row in cur.fetchall() if row and len(row) > 1}
         return "updated_at" in cols
-    except Exception:
+    except sqlite3.Error as e:
+        log.debug("ship_state schema check failed: %r", e)
         return False
 
 

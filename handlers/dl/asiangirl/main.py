@@ -1,4 +1,3 @@
-
 import asyncio
 import logging
 import os
@@ -7,16 +6,17 @@ import time
 import uuid
 from urllib.parse import urlparse
 
-from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
-from handlers.dl.utils import FileSizeLimitExceeded, sanitize_filename
+from curl_cffi import requests as curl_requests
+from handlers.dl.constants import MAX_TG_SIZE, TMP_DIR
+from handlers.dl.progress import edit_status
+from handlers.dl.utils import FileSizeLimitExceeded, TTLProbeCache, sanitize_filename
 
-from .constants import UA
 from . import extractor
+from .constants import UA
 
 log = logging.getLogger(__name__)
 
-_PROBE_CACHE: dict = {}
-_CACHE_TTL = 300.0
+_PROBE_CACHE = TTLProbeCache(300.0)
 
 
 def is_asiangirl_url(url: str) -> bool:
@@ -31,37 +31,28 @@ def is_asiangirl_url(url: str) -> bool:
     return len(parts) >= 2 and parts[0].lower() == "v" and bool(parts[1])
 
 
-def _prune_cache():
-    now = time.time()
-    for key in [k for k, v in list(_PROBE_CACHE.items())
-                if now - v.get("ts", 0) > _CACHE_TTL]:
-        _PROBE_CACHE.pop(key, None)
-
-
-def cache_probe(post_url: str, probe: dict) -> None:
-    _prune_cache()
-    _PROBE_CACHE[(post_url or "").strip()] = {"ts": time.time(), "probe": probe}
-
-
-def peek_probe(post_url: str) -> dict | None:
-    key = (post_url or "").strip()
-    item = _PROBE_CACHE.get(key)
-    if not item:
-        return None
-    if time.time() - item.get("ts", 0) > _CACHE_TTL:
-        _PROBE_CACHE.pop(key, None)
-        return None
-    return item.get("probe")
-
-
 def probe_asiangirl(raw_url: str) -> dict:
     url = (raw_url or "").strip()
-    cached = peek_probe(url)
+    cached = _PROBE_CACHE.get(url)
     if cached:
         return cached
     data = extractor.scrape_post(url)
-    cache_probe(url, data)
+    _PROBE_CACHE.set(url, data)
     return data
+
+
+def _download_thumb(session: curl_requests.Session, thumb_url: str, out_path: str) -> str | None:
+    if not thumb_url:
+        return None
+    try:
+        r = session.get(thumb_url, timeout=15)
+        if r.status_code == 200 and r.content and len(r.content) > 100:
+            with open(out_path, "wb") as f:
+                f.write(r.content)
+            return out_path
+    except Exception as e:
+        log.debug("AsianGirlPorn thumb fetch failed | err=%r", e)
+    return None
 
 
 async def asiangirl_download(
@@ -80,7 +71,7 @@ async def asiangirl_download(
     url = (raw_url or "").strip()
 
     probe = await asyncio.to_thread(extractor.scrape_post, url)
-    cache_probe(url, probe)
+    _PROBE_CACHE.set(url, probe)
 
     title = probe.get("title") or "AsianGirlPorn Video"
     stream_url = probe.get("stream_url") or ""
@@ -89,10 +80,9 @@ async def asiangirl_download(
 
     is_audio = fmt_key == "mp3"
     ext_name = "mp3" if is_audio else "mp4"
-    out_path = os.path.join(TMP_DIR, f"{sanitize_filename(title, 80)}.{ext_name}")
+    out_path = os.path.join(TMP_DIR, f"{uuid.uuid4().hex[:10]}_{sanitize_filename(title, 80)}.{ext_name}")
 
     if not metadata_ready and status_msg_id:
-        from handlers.dl.progress import edit_status
         await edit_status(
             bot, chat_id, status_msg_id,
             "<b>Downloading AsianGirlPorn...</b>", label="AsianGirlPorn",
@@ -102,9 +92,10 @@ async def asiangirl_download(
     os.makedirs(work_dir, exist_ok=True)
     tmp_out = os.path.join(work_dir, f"full.{ext_name}")
 
-    from curl_cffi import requests as curl_requests
-    session = curl_requests.Session(impersonate="chrome",
-                                    headers={"User-Agent": UA, "Referer": url})
+    session = curl_requests.Session(
+        impersonate="chrome",
+        headers={"User-Agent": UA, "Referer": url},
+    )
 
     try:
         t0 = time.monotonic()
@@ -152,17 +143,28 @@ async def asiangirl_download(
             title, size / 1048576, time.monotonic() - t0,
         )
 
+        thumb_path = None
+        poster_url = probe.get("poster") or ""
+        if poster_url:
+            thumb_dest = os.path.join(TMP_DIR, f"{uuid.uuid4().hex[:10]}_thumb.jpg")
+            thumb_path = await asyncio.to_thread(_download_thumb, session, poster_url, thumb_dest)
+
         result = {
             "path": out_path,
             "title": title,
-            "thumb": probe.get("poster"),
             "remux_done": True,
         }
+        if thumb_path:
+            result["thumb"] = thumb_path
         if is_audio:
             result["artist"] = "AsianGirl.Porn"
         return result
 
     finally:
+        try:
+            session.close()
+        except Exception:
+            pass
         shutil.rmtree(work_dir, ignore_errors=True)
         if os.path.exists(tmp_out) and not os.path.exists(out_path):
             try:

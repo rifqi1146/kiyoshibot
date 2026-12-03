@@ -7,8 +7,6 @@ UA = (
 
 HTTP_TIMEOUT = 30
 
-DARKNESSPORN_HOSTS = ("darknessporn.com", "www.darknessporn.com")
-
 DARKNESSPORN_PROGRESS_INTERVAL = float(
     os.getenv("DARKNESSPORN_PROGRESS_INTERVAL", "2.5")
 )
