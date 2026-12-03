@@ -8,6 +8,7 @@ import aiohttp
 import aiofiles
 import logging
 import subprocess
+from curl_cffi.requests import AsyncSession
 from utils.http import get_http_session
 
 from handlers.dl.constants import TMP_DIR, MAX_TG_SIZE
@@ -17,6 +18,7 @@ from handlers.dl.progress import TransferStats
 
 from .constants import (
     USER_AGENT,
+    NATIVE_IMPERSONATE,
     TIKTOK_PROGRESS,
     TIKTOK_PROGRESS_INTERVAL,
     TIKTOK_DOWNLOAD_ENGINE,
@@ -260,33 +262,111 @@ async def _download_direct_video(media: dict, bot, chat_id, status_msg_id) -> di
     raise RuntimeError(f"All TikTok direct video URLs failed: {last_err}")
 
 
-async def _download_album_images(session, image_urls: list[str], title: str, bot, chat_id, status_msg_id, headers: dict | None = None) -> list[dict]:
-    if not image_urls:
+async def _download_album_images(session, image_urls: list[str | list[str]], title: str, bot, chat_id, status_msg_id, headers: dict | None = None) -> list[dict]:
+    normalized: list[list[str]] = []
+    for entry in image_urls or []:
+        if isinstance(entry, (list, tuple)):
+            cands = [str(u).strip() for u in entry if str(u or "").strip()]
+        else:
+            u = str(entry or "").strip()
+            cands = [u] if u else []
+        if cands:
+            normalized.append(cands)
+    if not normalized:
         return []
-    total = len(image_urls)
+    total = len(normalized)
     sem = asyncio.Semaphore(8)
     results = [None] * total
+    chunk_size = max(64 * 1024, int(TIKTOK_ALBUM_CHUNK_SIZE or 256 * 1024))
+    cf_session = None
+    cf_lock = asyncio.Lock()
 
-    async def one(idx: int, image_url: str):
+    async def _get_cf_session():
+        nonlocal cf_session
+        async with cf_lock:
+            if cf_session is None:
+                cf_session = AsyncSession(impersonate=NATIVE_IMPERSONATE, timeout=120)
+            return cf_session
+
+    async def one(idx: int, candidates: list[str]):
+        slide_num = idx + 1
+        safe_title = sanitize_filename(title or "TikTok Slideshow")
+        out_path = f"{TMP_DIR}/{uuid.uuid4().hex}_{safe_title}_{slide_num}.jpg"
         async with sem:
-            safe_title = sanitize_filename(title or "TikTok Slideshow")
-            out_path = f"{TMP_DIR}/{uuid.uuid4().hex}_{safe_title}_{idx + 1}.jpg"
+            last_err = None
             try:
-                async with session.get(image_url, headers=headers, timeout=aiohttp.ClientTimeout(total=120), allow_redirects=True) as r:
-                    if r.status >= 400:
-                        raise RuntimeError(f"Image HTTP {r.status}")
-                    async with aiofiles.open(out_path, "wb") as f:
-                        async for chunk in r.content.iter_chunked(max(64 * 1024, int(TIKTOK_ALBUM_CHUNK_SIZE or 256 * 1024))):
-                            if chunk:
-                                await f.write(chunk)
-                results[idx] = {"type": "photo", "path": out_path}
-                log.info("TikTok slideshow image saved | index=%s/%s file=%s", idx + 1, total, out_path)
-            except Exception as e:
-                log.exception("Failed to download slideshow image | index=%s url=%s err=%r", idx, image_url, e)
+                for candidate_url in candidates:
+                    try:
+                        async with session.get(candidate_url, headers=headers, timeout=aiohttp.ClientTimeout(total=120), allow_redirects=True) as r:
+                            if r.status >= 400:
+                                raise RuntimeError(f"Image HTTP {r.status}")
+                            written = 0
+                            async with aiofiles.open(out_path, "wb") as f:
+                                async for chunk in r.content.iter_chunked(chunk_size):
+                                    if chunk:
+                                        await f.write(chunk)
+                                        written += len(chunk)
+                            if written <= 0:
+                                raise RuntimeError("Empty image response")
+                        results[idx] = {"type": "photo", "path": out_path}
+                        log.info("TikTok slideshow image saved | index=%s/%s file=%s", slide_num, total, out_path)
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        last_err = e
+                        _safe_remove_file(out_path, "partial slideshow image")
+                        log.debug("TikTok slideshow aiohttp candidate failed | index=%s/%s url=%s err=%r", slide_num, total, candidate_url[:140], e)
+
+                for candidate_url in candidates:
+                    try:
+                        cs = await _get_cf_session()
+                        async with cs.stream("GET", candidate_url, headers=headers, timeout=120, allow_redirects=True) as r:
+                            if r.status_code >= 400:
+                                raise RuntimeError(f"Image HTTP {r.status_code}")
+                            written = 0
+                            async with aiofiles.open(out_path, "wb") as f:
+                                async for chunk in r.aiter_content(chunk_size=chunk_size):
+                                    if chunk:
+                                        await f.write(chunk)
+                                        written += len(chunk)
+                            if written <= 0:
+                                raise RuntimeError("Empty image response")
+                        results[idx] = {"type": "photo", "path": out_path}
+                        log.info("TikTok slideshow image saved | index=%s/%s via=curl_cffi file=%s", slide_num, total, out_path)
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        last_err = e
+                        _safe_remove_file(out_path, "partial slideshow image")
+                        log.debug("TikTok slideshow curl_cffi candidate failed | index=%s/%s url=%s err=%r", slide_num, total, candidate_url[:140], e)
+
+                log.warning("Failed to download slideshow image | index=%s/%s url=%s err=%r", slide_num, total, candidates[0], last_err)
                 _safe_remove_file(out_path, "failed slideshow image")
+                raise last_err or RuntimeError("Slideshow image download failed")
+            except asyncio.CancelledError:
+                _safe_remove_file(out_path, "cancelled slideshow image")
                 raise
 
-    await asyncio.gather(*(one(i, url) for i, url in enumerate(image_urls)))
+    tasks = [asyncio.create_task(one(i, cands)) for i, cands in enumerate(normalized)]
+    try:
+        await asyncio.gather(*tasks)
+    except Exception:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for item in results:
+            if isinstance(item, dict):
+                _safe_remove_file(item.get("path"), "aborted slideshow image")
+        raise
+    finally:
+        if cf_session is not None:
+            try:
+                await cf_session.close()
+            except Exception:
+                pass
     return [x for x in results if x]
 
 
@@ -295,7 +375,7 @@ async def _download_direct_album(media: dict, bot, chat_id, status_msg_id) -> di
     session = await get_http_session()
     _purge_tiktok_session_cookies(session)
     title = (media.get("title") or "TikTok Slideshow").strip()
-    image_urls = [u for u in (media.get("images") or []) if u]
+    image_urls = media.get("image_variants") or [u for u in (media.get("images") or []) if u]
     if not image_urls:
         raise RuntimeError("TikTok slideshow images not found")
     cookie_header = _cookie_header(media.get("cookies"))
@@ -512,7 +592,7 @@ async def _download_direct_slideshow_video(media: dict, bot, chat_id, status_msg
     session = await get_http_session()
     _purge_tiktok_session_cookies(session)
     title = (media.get("title") or "TikTok Slideshow").strip()
-    image_urls = [u for u in (media.get("images") or []) if u]
+    image_urls = media.get("image_variants") or [u for u in (media.get("images") or []) if u]
     if not image_urls:
         raise RuntimeError("TikTok slideshow images not found")
     cookie_header = _cookie_header(media.get("cookies"))

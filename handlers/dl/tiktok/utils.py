@@ -11,6 +11,7 @@ from telegram.error import RetryAfter
 
 from handlers.dl.constants import TMP_DIR
 from handlers.dl.progress import edit_status, prune_edit_cache, render_progress_text
+from handlers.dl.utils import host_from_url
 from utils.config import LOG_CHAT_ID
 
 from .constants import (
@@ -313,6 +314,24 @@ def _prioritize_video_urls(urls: list[str]) -> list[str]:
     others = [u for u in urls if u not in play and u not in cdn_ok and "webapp-prime" not in u]
     prime = [u for u in urls if "webapp-prime" in u]
     return play + cdn_ok + others + prime
+
+
+def _prioritize_image_urls(urls: list[str]) -> list[str]:
+    p16 = []
+    other_cdn = []
+    rest = []
+    p19 = []
+    for u in urls:
+        host = host_from_url(u)
+        if host.startswith("p16"):
+            p16.append(u)
+        elif host.startswith("p19"):
+            p19.append(u)
+        elif "tiktokcdn" in host or "ibyteimg" in host:
+            other_cdn.append(u)
+        else:
+            rest.append(u)
+    return p16 + other_cdn + rest + p19
 
 
 def _extract_debug_markers(html_text: str) -> dict:

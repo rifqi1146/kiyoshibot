@@ -31,6 +31,7 @@ from .utils import (
     _int_meta,
     _duration_meta,
     _prioritize_video_urls,
+    _prioritize_image_urls,
 )
 
 log = logging.getLogger(__name__)
@@ -75,16 +76,6 @@ def _json_walk(obj, key: str):
             if found is not None:
                 return found
     return None
-
-
-def _pick_first_url(value) -> str:
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    if isinstance(value, list):
-        for x in value:
-            if isinstance(x, str) and x.strip():
-                return x.strip()
-    return ""
 
 
 def _looks_like_http_url(value: str) -> bool:
@@ -133,14 +124,22 @@ def _parse_direct_media(item: dict) -> dict:
     image_post = item.get("imagePost") or item.get("image_post") or {}
     if isinstance(image_post, dict) and isinstance(image_post.get("images"), list) and image_post.get("images"):
         images = []
+        image_variants = []
         for img in image_post.get("images") or []:
-            image_url = _pick_first_url(
-                (((img or {}).get("imageURL") or {}).get("urlList"))
-                or (((img or {}).get("displayImage") or {}).get("urlList"))
-                or (((img or {}).get("ownerWatermarkImage") or {}).get("urlList"))
-            )
-            if image_url:
-                images.append(image_url)
+            if not isinstance(img, dict):
+                continue
+            variants = []
+            for key in ("imageURL", "displayImage", "ownerWatermarkImage"):
+                node = img.get(key)
+                if not isinstance(node, dict):
+                    continue
+                raw_urls = node.get("urlList") or node.get("UrlList")
+                for u in _prioritize_image_urls(_collect_url_list(raw_urls)):
+                    if u not in variants:
+                        variants.append(u)
+            if variants:
+                images.append(variants[0])
+                image_variants.append(variants)
         if images:
             music_urls = _extract_music_urls(item)
             return {
@@ -148,6 +147,7 @@ def _parse_direct_media(item: dict) -> dict:
                 "title": title,
                 "desc": desc,
                 "images": images,
+                "image_variants": image_variants,
                 "music_url": music_urls[0] if music_urls else "",
                 "music_urls": music_urls,
             }
