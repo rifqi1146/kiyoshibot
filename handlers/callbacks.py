@@ -1,8 +1,9 @@
-from telegram.ext import CallbackQueryHandler
+from telegram.ext import CallbackQueryHandler, ChosenInlineResultHandler, InlineQueryHandler
 
 from handlers.help import help_callback
 from handlers.gsearch import gsearch_callback
 from handlers.dl.router import dl_callback, dlask_callback, dlres_callback, dlengine_callback, tiktok_slideshow_callback
+from handlers.dl.inline import inline_dl_callback, inline_dl_chosen, inline_dl_query
 from handlers.asupan import asupan_callback
 from handlers.helpowner import helpowner_callback
 from handlers.payment.buypremium import buyprem_callback
@@ -83,5 +84,8 @@ def register_callbacks(app):
     )
     app.add_handler(CallbackQueryHandler(account_callback, pattern=r"^vpsacc:"))
     app.add_handler(CallbackQueryHandler(firewall_callback, pattern=r"^fwr:"))
+    app.add_handler(InlineQueryHandler(inline_dl_query))
+    app.add_handler(ChosenInlineResultHandler(inline_dl_chosen))
+    app.add_handler(CallbackQueryHandler(inline_dl_callback, pattern=r"^inldl:"))
 
     

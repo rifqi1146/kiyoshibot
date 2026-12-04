@@ -129,6 +129,7 @@ HELP_TEXT = {
         "\n"
         "- `/dl <url>`: Download media from supported platforms\n"
         "- `/dl <url> --details`: Download media with full post metadata caption (TikTok, Instagram, X, Reddit, Pinterest, Threads)\n"
+        "- `@bot <url>`: Inline download in any chat without adding the bot (supports Video, MP3, and `--details`)\n"
         "- `/asupan`: Get a random short video\n"
         "- `/music <query>`: Search and download songs\n"
         "- `/nobg`: Remove image background via photo reply\n"

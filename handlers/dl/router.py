@@ -1093,16 +1093,18 @@ async def _dl_worker(app, chat_id, reply_to, raw_url, fmt_key, status_msg_id, fo
     bot = app.bot
     path = None
     t_detect = time.monotonic()
+    current_stage = "detection"
+    platform = _platform_label(raw_url)
     try:
         since_msg_str = f" since_msg={time.time() - msg_date:.2f}s" if msg_date > 0 else ""
         log.info(
-            "Download worker start | url=%s fmt_key=%s format_id=%s has_audio=%s engine=%s%s",
-            raw_url, fmt_key, format_id, has_audio, engine, since_msg_str,
+            "Download worker start | platform=%s url=%s fmt_key=%s format_id=%s has_audio=%s engine=%s%s",
+            platform, raw_url, fmt_key, format_id, has_audio, engine, since_msg_str,
         )
         is_tiktok_url = is_tiktok(raw_url)
         stage("detection", t_detect, job=raw_url)
+        current_stage = "scrape"
         if is_tiktok_url:
-            async with TIKTOK_LOCK:
                 t_tiktok = time.monotonic()
                 path = await tiktok_download(raw_url, bot, chat_id, status_msg_id, fmt_key, metadata_ready=metadata_ready)
                 stage("tiktok_download", t_tiktok, job=raw_url)
@@ -1184,11 +1186,13 @@ async def _dl_worker(app, chat_id, reply_to, raw_url, fmt_key, status_msg_id, fo
             if status_msg_id:
                 await _safe_delete_message(bot, chat_id, status_msg_id, "download status")
             return
+        current_stage = "prepare"
         prepare_started = time.monotonic()
         adult_social = bool(isinstance(path, dict) and path.get("sensitive"))
         path = await prepare_download_result_for_send(path, fmt_key=fmt_key)
         stage("processing", prepare_started, job=raw_url)
         log.info("Prepare media done | url=%s elapsed=%.2fs", raw_url, time.monotonic() - prepare_started)
+        current_stage = "upload"
         upload_started = time.monotonic()
         has_spoiler = False
         if chat_type != "private" and is_spoiler_enabled(chat_id, chat_type):
@@ -1251,11 +1255,16 @@ async def _dl_worker(app, chat_id, reply_to, raw_url, fmt_key, status_msg_id, fo
                 known_size=known_size,
                 chat_type=chat_type,
             )
-        log.warning("Download worker failed | chat_id=%s url=%s err=%r", chat_id, raw_url, e)
+        log.warning(
+            "Download worker failed | platform=%s stage=%s chat_id=%s url=%s err=%r",
+            platform, current_stage, chat_id, raw_url, e,
+        )
         await _cleanup_download_result(path)
         public_err = html.escape(err.strip())[:3500] or "Unknown downloader error"
-        await _safe_edit_error(bot, chat_id, status_msg_id, f"<b>Download failed</b>\n\n<code>{public_err}</code>")
-
+        if "unsupported url" in err.lower():
+            await _safe_edit_error(bot, chat_id, status_msg_id, f"<b>Unsupported URL</b>\n\n<code>{public_err}</code>")
+        else:
+            await _safe_edit_error(bot, chat_id, status_msg_id, f"<b>Download failed ({html.escape(platform)})</b>\n\n<code>{public_err}</code>")
 
 async def _download_one_for_batch(url: str, fmt_key: str, bot, chat_id, status_msg_id, message_thread_id=None, user_id: int | None = None, chat_type: str = "private"):
     if is_tiktok(url):
@@ -1293,6 +1302,7 @@ async def _batch_dl_worker(app, chat_id, reply_to, urls: list, status_msg_id, fm
     lock = asyncio.Lock()
     sem = asyncio.Semaphore(5)
     results = [None] * total
+    errors: list[tuple[str, str, str] | None] = [None] * total
 
     async def _render(status_text: str):
         if not status_msg_id:
@@ -1304,13 +1314,16 @@ async def _batch_dl_worker(app, chat_id, reply_to, urls: list, status_msg_id, fm
 
     t0 = time.monotonic()
     log.info("Batch download start | chat_id=%s total=%s urls=%s", chat_id, total, urls)
-    await _render(f"📦 <b>Batch download started</b>\n<code>{done['n']}/{total}</code> selesai...")
+    await _render(f"📦 <b>Batch download started</b>\n<code>{done['n']}/{total}</code> done...")
 
     async def _task(idx: int, u: str):
+        platform = _platform_label(u)
+        item_stage = "scrape"
         async with sem:
             try:
                 res = await _download_one_for_batch(u, fmt_key, bot, chat_id, None, message_thread_id, user_id=user_id, chat_type=chat_type)
                 if res:
+                    item_stage = "prepare"
                     res = await prepare_download_result_for_send(res, fmt_key=fmt_key)
                 if res:
                     res = res if isinstance(res, dict) else {"path": res}
@@ -1322,19 +1335,37 @@ async def _batch_dl_worker(app, chat_id, reply_to, urls: list, status_msg_id, fm
                         log.info("Spoiler applied | chat_id=%s scope=batch domain=%s", chat_id, _host(u))
                 results[idx] = res
             except Exception as e:
-                log.warning("Batch item failed | url=%s err=%r", u, e)
+                reason = str(e).strip() or repr(e)
+                log.warning(
+                    "Batch item failed | idx=%s/%s platform=%s stage=%s url=%s err=%r",
+                    idx + 1, total, platform, item_stage, u, e,
+                )
+                errors[idx] = (u, platform, reason)
                 results[idx] = None
             finally:
                 async with lock:
                     done["n"] += 1
-                    await _render(f"📦 <b>Batch downloading...</b>\n<code>{done['n']}/{total}</code> selesai")
+                    await _render(f"📦 <b>Batch downloading...</b>\n<code>{done['n']}/{total}</code> done")
 
     await asyncio.gather(*(_task(i, u) for i, u in enumerate(urls)))
     ok = [r for r in results if r]
-    log.info("Batch download done | chat_id=%s ok=%s/%s elapsed=%.2fs", chat_id, len(ok), total, time.monotonic() - t0)
+    failed = [err for err in errors if err is not None]
+    log.info("Batch download done | chat_id=%s ok=%s/%s failed=%s elapsed=%.2fs", chat_id, len(ok), total, len(failed), time.monotonic() - t0)
+
+    def _format_failed_lines(items: list[tuple[str, str, str]]) -> list[str]:
+        out = []
+        for u, plat, reason in items:
+            short_u = u if len(u) <= 60 else u[:57] + "..."
+            out.append(f"• <b>{html.escape(plat)}</b> (<code>{html.escape(short_u)}</code>): <code>{html.escape(reason[:200])}</code>")
+        return out
 
     if not ok:
-        await _render("<b>Batch download failed</b>\n\n<code>All links failed to download.</code>")
+        lines = ["<b>Batch download failed</b>\n"]
+        if failed:
+            lines.extend(_format_failed_lines(failed))
+        else:
+            lines.append("<code>All links failed to download.</code>")
+        await _render("\n".join(lines)[:3900])
         return
 
     await _render(f"📤 <b>Uploading {len(ok)} item...</b>")
@@ -1357,6 +1388,20 @@ async def _batch_dl_worker(app, chat_id, reply_to, urls: list, status_msg_id, fm
         if status_msg_id:
             await _safe_delete_message(bot, chat_id, status_msg_id, "batch status")
 
+    if failed:
+        lines = [f"<b>{len(failed)}/{total} link(s) failed to download:</b>\n"]
+        lines.extend(_format_failed_lines(failed))
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="\n".join(lines)[:3900],
+                parse_mode="HTML",
+                reply_to_message_id=reply_to,
+                message_thread_id=message_thread_id,
+                disable_web_page_preview=True,
+            )
+        except Exception as send_err:
+            log.warning("Failed to send batch partial failure summary | chat_id=%s err=%r", chat_id, send_err)
 
 async def dl_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_join_or_block(update, context):
@@ -1542,12 +1587,14 @@ async def dl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_join_or_block(update, context):
         return
     await q.answer()
-    if not q.message:
+    if not q.message and not q.inline_message_id:
         return
     if not data:
         return await q.edit_message_text("Data expired.")
 
-    ok, reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
+    chat_id = q.message.chat.id if q.message else 0
+    chat_type = q.message.chat.type if q.message else str(data.get("chat_type") or "private")
+    ok, reason = _premium_link_allowed(data["url"], q.from_user.id, chat_id, chat_type)
     if not ok:
         DL_CACHE.pop(dl_id, None)
         return await q.edit_message_text(_premium_link_block_text("single", reason, url=data["url"]), parse_mode="HTML")
@@ -1569,7 +1616,7 @@ async def tiktok_slideshow_callback(update: Update, context: ContextTypes.DEFAUL
     if not await require_join_or_block(update, context):
         return
     await q.answer()
-    if not q.message:
+    if not q.message and not q.inline_message_id:
         return
     if not data:
         return await q.edit_message_text("Request expired.")
@@ -1586,6 +1633,20 @@ async def tiktok_slideshow_callback(update: Update, context: ContextTypes.DEFAUL
         return await q.edit_message_text("Invalid slideshow option.")
     await q.edit_message_text(_metadata_status(data["url"]), parse_mode="HTML")
     DL_CACHE.pop(dl_id, None)
+    if q.inline_message_id or data.get("inline_message_id"):
+        from .inline import start_inline_dl
+        from .state import INLINE_CACHE
+        inl_id = str(data.get("inline_id") or uuid.uuid4().hex[:10])
+        entry = INLINE_CACHE.get(inl_id) or {
+            "url": data["url"],
+            "user": q.from_user.id,
+            "user_id": q.from_user.id,
+            "chat_type": data.get("chat_type") or "private",
+            "inline_message_id": q.inline_message_id or data.get("inline_message_id"),
+            "ts": time.time(),
+        }
+        context.application.create_task(start_inline_dl(context, inl_id, entry, fmt_key=fmt_key, skip_picker=True))
+        return
     return await _start_dl_task(
         context=context,
         message=q.message,
@@ -1609,7 +1670,7 @@ async def dlres_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not await require_join_or_block(update, context):
         return
-    if not q.message:
+    if not q.message and not q.inline_message_id:
         await q.answer()
         return
 
@@ -1617,7 +1678,9 @@ async def dlres_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         return await q.edit_message_text("Request expired.")
 
-    ok, reason = _premium_link_allowed(data["url"], q.from_user.id, q.message.chat.id, q.message.chat.type)
+    chat_id = q.message.chat.id if q.message else 0
+    chat_type = q.message.chat.type if q.message else str(data.get("chat_type") or "private")
+    ok, reason = _premium_link_allowed(data["url"], q.from_user.id, chat_id, chat_type)
     if not ok:
         await q.answer()
         DL_CACHE.pop(dl_id, None)
@@ -1649,6 +1712,33 @@ async def dlres_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         time.time() - float(data.get("msg_date") or data.get("ts") or time.time()),
     )
 
+    if q.inline_message_id or data.get("inline_message_id"):
+        from .inline import start_inline_dl
+        from .state import INLINE_CACHE
+        inl_id = str(data.get("inline_id") or uuid.uuid4().hex[:10])
+        entry = INLINE_CACHE.get(inl_id) or {
+            "url": data["url"],
+            "user": q.from_user.id,
+            "user_id": q.from_user.id,
+            "chat_type": chat_type,
+            "inline_message_id": q.inline_message_id or data.get("inline_message_id"),
+            "ts": time.time(),
+        }
+        context.application.create_task(
+            start_inline_dl(
+                context,
+                inl_id,
+                entry,
+                fmt_key="video",
+                format_id=_format_id_for_engine(engine, height, picked),
+                has_audio=bool(picked.get("has_audio")),
+                engine=_engine_for_picked(engine, picked),
+                known_size=int(picked.get("total_size") or 0),
+                skip_picker=True,
+            )
+        )
+        return
+
     if silent_picker:
         await _safe_delete_message(context.bot, q.message.chat.id, q.message.message_id, "resolution picker")
         return await _start_dl_task(
@@ -1675,7 +1765,6 @@ async def dlres_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         engine=_engine_for_picked(engine, picked),
         known_size=int(picked.get("total_size") or 0),
     )
-
 
 try:
     init_premium_db()

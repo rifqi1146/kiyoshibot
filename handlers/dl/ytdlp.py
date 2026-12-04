@@ -246,7 +246,7 @@ def _safe_rmtree(path: str, label: str):
     except Exception as e:
         log.warning("Failed to remove %s directory | dir=%s err=%s", label, path, e)
 
-async def gallerydl_fallback(url: str, job_id: str, bot, chat_id, status_msg_id, status_text: str = "<b>yt-dlp failed, fallback to gallery-dl...</b>"):
+async def gallerydl_fallback(url: str, job_id: str, bot, chat_id, status_msg_id, status_text: str = "<b>Trying fallback extractor...</b>"):
     GALLERY_DL = resolve_bin("gallery-dl")
     if not GALLERY_DL:
         log.warning("gallery-dl not found in PATH")
@@ -379,12 +379,16 @@ def _extract_tool_error(stdout_text: str, stderr_text: str, code: int, tool_name
             return "File exceeds 2GB limit. Download canceled."
         if lower.startswith(skip_starts):
             continue
+        if "unsupported url" in lower:
+            return "Unsupported URL"
         if "error:" in lower:
             idx = lower.rfind("error:")
             msg = line[idx + len("error:"):].strip()
+            if "unsupported url" in msg.lower():
+                return "Unsupported URL"
             return msg or f"{tool_name} exited with code {code}"
         keys = (
-            "unsupported url", "unable to extract", "video unavailable", "private video",
+            "unable to extract", "video unavailable", "private video",
             "sign in to confirm", "requested format is not available", "http error",
             "forbidden", "cloudflare", "login required", "members only", "429", "403"
         )
@@ -637,12 +641,14 @@ async def ytdlp_download(url, fmt_key, bot, chat_id, status_msg_id, format_id: s
                 if picked:
                     return {"path": picked, "title": _extract_title_from_path(picked, job_id)}
             if not is_yt and "exceeds 2GB" not in yt_error:
-                log.warning("yt-dlp video download failed, trying gallery-dl fallback | url=%s job_id=%s err=%s", url, job_id, yt_error)
+                log.warning("yt-dlp failed, trying gallery-dl fallback | url=%s job_id=%s stage=ytdlp err=%s", url, job_id, yt_error)
                 fallback = await gallerydl_fallback(url=url, job_id=job_id, bot=bot, chat_id=chat_id, status_msg_id=status_msg_id)
                 if fallback:
                     return fallback
+            if "unsupported url" in yt_error.lower():
+                host = _host(url)
+                raise RuntimeError(f"Unsupported URL ({host})" if host else "Unsupported URL")
             raise RuntimeError(yt_error)
-
     files = _list_job_outputs(job_id)
     log.info("yt-dlp output candidates | job_id=%s count=%s", job_id, len(files))
     log.debug("yt-dlp output files | job_id=%s files=%s", job_id, files)

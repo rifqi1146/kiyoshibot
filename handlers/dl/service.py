@@ -1008,8 +1008,11 @@ async def download_non_tiktok(raw_url, fmt_key, bot, chat_id, status_msg_id, for
         "strict_adult": strict_adult,
     }
 
+    soft_errors = []
+
     def _instagram_soft_failure(route, url, exc):
-        log.warning("Instagram API download failed, falling back to yt-dlp | url=%s err=%r", url, exc)
+        soft_errors.append((route.label, exc))
+        log.warning("Scraper failed, trying fallback | platform=%s stage=scrape url=%s err=%r", route.label, url, exc)
 
     result = await dispatch(raw_url, PLATFORM_ROUTES, kwargs, on_soft_failure=_instagram_soft_failure)
     if result is not None:
@@ -1042,10 +1045,16 @@ async def download_non_tiktok(raw_url, fmt_key, bot, chat_id, status_msg_id, for
         return result
 
     t0 = time.monotonic()
-    result = await ytdlp_download(raw_url, fmt_key, bot, chat_id, status_msg_id, format_id=format_id, has_audio=has_audio, known_size=known_size)
+    try:
+        result = await ytdlp_download(raw_url, fmt_key, bot, chat_id, status_msg_id, format_id=format_id, has_audio=has_audio, known_size=known_size)
+    except Exception as ytdlp_err:
+        if soft_errors:
+            plat, orig_err = soft_errors[-1]
+            log.warning("Fallback failed | platform=%s stage=fallback url=%s orig_err=%r fallback_err=%r", plat, raw_url, orig_err, ytdlp_err)
+            raise RuntimeError(f"{plat.capitalize()} download failed: {orig_err}") from ytdlp_err
+        raise
     stage("scrape+download:ytdlp", t0, job=raw_url)
     return result
-
 
 async def send_batch_downloaded_media(bot, chat_id, reply_to, status_msg_id, results: list, message_thread_id=None, has_spoiler=False):
     album_items: list[dict] = []

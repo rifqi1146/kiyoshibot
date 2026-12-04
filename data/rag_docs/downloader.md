@@ -7,6 +7,7 @@ KiyoshiBot menyediakan fitur unduh video, audio, gambar, dan galeri otomatis dar
 - `/dl <url> --details`: Unduh media langsung beserta metadata lengkap postingan (TikTok, Instagram, X/Twitter, Reddit, Pinterest, Threads) sebagai caption Rich Message dalam satu pesan.
 - Auto-Download: Jika fitur `/autodl enable` aktif di grup, cukup kirim link langsung tanpa mengetik `/dl` (tambahkan `--details` pada link TikTok, Instagram, X, Reddit, Pinterest, atau Threads untuk mengirim media beserta metadata lengkap).
 - Batch Download: Kirim 2-5 link sekaligus dalam satu pesan untuk download otomatis sebagai satu album.
+- Inline Download (`@bot <url>`): Unduh media langsung dari chat mana pun tanpa bot harus bergabung ke grup, mendukung Video, MP3, `--details`, pemilih resolusi, serta carousel album (`< 1/N >`).
 - `/asupan`: Kirim video acak FYP TikTok (khusus chat/grup yang mengaktifkan `/asupann enable`).
 
 ## Flag --details (Media + Metadata Lengkap)

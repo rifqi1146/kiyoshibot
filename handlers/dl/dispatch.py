@@ -47,6 +47,7 @@ async def dispatch(raw_url, routes, kwargs, on_soft_failure=None):
             raise
         except Exception as e:
             if not route.soft:
+                log.warning("Scraper failed | platform=%s stage=scrape url=%s err=%r", route.label, raw_url, e)
                 raise
             if on_soft_failure:
                 on_soft_failure(route, raw_url, e)

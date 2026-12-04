@@ -224,6 +224,19 @@ async def _group_label(bot, group_id: int, fallback: str = ""):
     return html.escape(title or str(group_id))
 
 
+def _is_welcome_verify_message(msg) -> bool:
+    if getattr(msg, "new_chat_members", None):
+        return True
+    text = (getattr(msg, "text", None) or "").strip()
+    if not text.startswith("/start"):
+        return False
+    parts = text.split()
+    if len(parts) < 2:
+        return False
+    head = parts[0].split("@", 1)[0].lower()
+    return head == "/start" and parts[1].startswith("verify_")
+
+
 async def blacklist_message_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
@@ -238,6 +251,8 @@ async def blacklist_message_gate(update: Update, context: ContextTypes.DEFAULT_T
             await reply_in_topic(msg, await _group_blacklist_text(context), parse_mode="HTML", disable_web_page_preview=True, reply_to_message_id=msg.message_id)
         raise ApplicationHandlerStop
     if not is_blacklisted(user.id):
+        return
+    if _is_welcome_verify_message(msg):
         return
     if is_bot_cmd:
         await reply_in_topic(msg, BLACKLIST_TEXT, parse_mode="HTML", reply_to_message_id=msg.message_id)
@@ -254,9 +269,10 @@ async def blacklist_callback_gate(update: Update, context: ContextTypes.DEFAULT_
         await query.answer("Bot is disabled in this group. Please contact the owner to reactivate it.", show_alert=True)
         raise ApplicationHandlerStop
     if is_blacklisted(user.id):
+        if str(getattr(query, "data", "") or "").startswith("vmethod:"):
+            return
         await query.answer("You have been blacklisted.", show_alert=True)
         raise ApplicationHandlerStop
-
 
 def _help_text():
     return (
