@@ -244,19 +244,15 @@ def _media_block(
     return {"type": kind, kind: media}
 
 
-async def send_rich_media_group(
-    bot: Bot,
-    chat_id: int,
+def build_rich_media_group_blocks(
     items: list,
     caption: str | None = None,
     credit: str | None = None,
     heading: str | None = None,
     summary: str | None = None,
     layout: str = "slideshow",
-    message_thread_id: int | None = None,
-    reply_to_message_id: int | None = None,
-    reply_markup=None,
-):
+    collapsible: bool = True,
+) -> tuple[list[dict], list[tuple[str, str]]]:
     attach: list[tuple[str, str]] = []
     slides: list[dict] = []
     for index, raw in enumerate(items):
@@ -281,20 +277,34 @@ async def send_rich_media_group(
         raise RuntimeError("Rich media group is empty")
     if len(attach) > _MAX_RICH_ATTACHMENTS:
         raise RuntimeError(f"Rich media group exceeds {_MAX_RICH_ATTACHMENTS} attachments")
+    if len(slides) > _MAX_RICH_ATTACHMENTS:
+        raise RuntimeError(f"Rich media group exceeds {_MAX_RICH_ATTACHMENTS} items")
 
     layout_key = "collage" if str(layout or "").strip().lower() == "collage" else "slideshow"
+    blocks: list[dict] = []
+    if heading:
+        blocks.append({"type": "heading", "text": heading, "size": 3})
+    blocks.append({"type": layout_key, "blocks": slides})
+    if caption:
+        blocks.append(_caption_block(caption, summary=summary, collapsible=collapsible))
+    if credit:
+        blocks.append({"type": "footer", "text": credit})
+    return blocks, attach
 
-    def build_blocks(collapsible: bool) -> list[dict]:
-        blocks: list[dict] = []
-        if heading:
-            blocks.append({"type": "heading", "text": heading, "size": 3})
-        blocks.append({"type": layout_key, "blocks": slides})
-        if caption:
-            blocks.append(_caption_block(caption, summary=summary, collapsible=collapsible))
-        if credit:
-            blocks.append({"type": "footer", "text": credit})
-        return blocks
 
+async def send_rich_media_group(
+    bot: Bot,
+    chat_id: int,
+    items: list,
+    caption: str | None = None,
+    credit: str | None = None,
+    heading: str | None = None,
+    summary: str | None = None,
+    layout: str = "slideshow",
+    message_thread_id: int | None = None,
+    reply_to_message_id: int | None = None,
+    reply_markup=None,
+):
     def build_payload(blocks: list[dict]) -> dict:
         payload: dict = {"chat_id": chat_id, "rich_message": {"blocks": blocks}}
         if message_thread_id:
@@ -306,10 +316,56 @@ async def send_rich_media_group(
             payload["reply_markup"] = markup
         return payload
 
+    blocks, attach = build_rich_media_group_blocks(
+        items, caption=caption, credit=credit, heading=heading, summary=summary, layout=layout, collapsible=bool(caption)
+    )
     try:
-        return await post_rich_multipart(bot, build_payload(build_blocks(collapsible=bool(caption))), attach)
+        return await post_rich_multipart(bot, build_payload(blocks), attach)
     except Exception as e:
         err = str(e).lower()
         if caption and ("unsupported" in err or "can't parse" in err):
-            return await post_rich_multipart(bot, build_payload(build_blocks(collapsible=False)), attach)
+            blocks, attach = build_rich_media_group_blocks(
+                items, caption=caption, credit=credit, heading=heading, summary=summary, layout=layout, collapsible=False
+            )
+            return await post_rich_multipart(bot, build_payload(blocks), attach)
+        raise
+
+
+async def edit_inline_rich_media_group(
+    bot: Bot,
+    inline_message_id: str,
+    items: list,
+    caption: str | None = None,
+    credit: str | None = None,
+    heading: str | None = None,
+    summary: str | None = None,
+    layout: str = "slideshow",
+    reply_markup=None,
+):
+    def build_payload(blocks: list[dict]) -> dict:
+        payload: dict = {"inline_message_id": inline_message_id, "rich_message": {"blocks": blocks}}
+        markup = _markup_to_dict(reply_markup)
+        if markup:
+            payload["reply_markup"] = markup
+        return payload
+
+    blocks, _ = build_rich_media_group_blocks(
+        items, caption=caption, credit=credit, heading=heading, summary=summary, layout=layout, collapsible=bool(caption)
+    )
+    try:
+        return await bot.do_api_request("editMessageText", build_payload(blocks))
+    except Exception as e:
+        if is_message_not_modified(e):
+            return None
+        err = str(e).lower()
+        if caption and ("unsupported" in err or "can't parse" in err):
+            blocks, _ = build_rich_media_group_blocks(
+                items, caption=caption, credit=credit, heading=heading, summary=summary, layout=layout, collapsible=False
+            )
+            try:
+                return await bot.do_api_request("editMessageText", build_payload(blocks))
+            except Exception as e2:
+                if is_message_not_modified(e2):
+                    return None
+                raise
         raise

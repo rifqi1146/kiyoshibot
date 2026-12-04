@@ -143,31 +143,29 @@ async def edit_rich(bot, chat_id: int, message_id: int, rich_html: str, plain_ht
         return None
 
 
-async def send_rich_with_media(
-    bot,
-    chat_id: int,
+def _build_rich_with_media_payload(
     items: list[dict],
     rich_html: str,
-    markup: InlineKeyboardMarkup | None = None,
     *,
-    reply_to_message_id: int | None = None,
-    message_thread_id: int | None = None,
     has_spoiler: bool = False,
-):
+) -> tuple[dict, list[tuple[str, str]]]:
     attach: list[tuple[str, str]] = []
     media_entries: list[dict] = []
     tags: list[str] = []
 
     for idx, item in enumerate(items):
+        file_id = str(item.get("file_id") or "").strip()
         path = item.get("path")
-        if not path or not os.path.isfile(path):
+        local = path if not file_id and path and os.path.isfile(path) else None
+        if not file_id and not local:
             continue
         raw_kind = str(item.get("type") or "").strip().lower()
         kind = "video" if raw_kind in ("video", "animation") else "photo"
         mid = f"m{idx}"
         spoiler = bool(has_spoiler or item.get("has_spoiler"))
-        media_obj: dict = {"type": kind, "media": f"attach://{mid}"}
-        attach.append((mid, path))
+        media_obj: dict = {"type": kind, "media": file_id or f"attach://{mid}"}
+        if local:
+            attach.append((mid, local))
 
         if kind == "video":
             media_obj["supports_streaming"] = True
@@ -179,11 +177,12 @@ async def send_rich_with_media(
                     val = 0
                 if val > 0:
                     media_obj[key] = val
-            thumb = item.get("thumb")
-            if thumb and os.path.isfile(thumb):
-                tid = f"t{idx}"
-                attach.append((tid, thumb))
-                media_obj["thumbnail"] = f"attach://{tid}"
+            if local:
+                thumb = item.get("thumb")
+                if thumb and os.path.isfile(thumb):
+                    tid = f"t{idx}"
+                    attach.append((tid, thumb))
+                    media_obj["thumbnail"] = f"attach://{tid}"
             tags.append(f'<video src="tg://video?id={mid}"' + (" tg-spoiler" if spoiler else "") + "></video>")
         else:
             tags.append(f'<img src="tg://photo?id={mid}"' + (" tg-spoiler" if spoiler else "") + "/>")
@@ -196,7 +195,21 @@ async def send_rich_with_media(
         raise RuntimeError("No valid media files for sendRichMessage")
 
     media_html = tags[0] if len(tags) == 1 else f"<tg-slideshow>{''.join(tags)}</tg-slideshow>"
-    rich_message: dict = {"html": media_html + rich_html, "media": media_entries}
+    return {"html": media_html + rich_html, "media": media_entries}, attach
+
+
+async def send_rich_with_media(
+    bot,
+    chat_id: int,
+    items: list[dict],
+    rich_html: str,
+    markup: InlineKeyboardMarkup | None = None,
+    *,
+    reply_to_message_id: int | None = None,
+    message_thread_id: int | None = None,
+    has_spoiler: bool = False,
+):
+    rich_message, attach = _build_rich_with_media_payload(items, rich_html, has_spoiler=has_spoiler)
     payload: dict = {"chat_id": chat_id, "rich_message": rich_message}
     if reply_to_message_id:
         payload["reply_parameters"] = {"message_id": reply_to_message_id}
@@ -212,4 +225,72 @@ async def send_rich_with_media(
         if payload.get("reply_parameters") and "replied" in str(e).lower() and "not found" in str(e).lower():
             payload.pop("reply_parameters", None)
             return await post_rich_multipart(bot, payload, attach)
+        raise
+
+
+async def edit_inline_rich(
+    bot,
+    inline_message_id: str,
+    rich_html: str,
+    plain_html: str,
+    markup: InlineKeyboardMarkup | None = None,
+):
+    payload: dict = {
+        "inline_message_id": inline_message_id,
+        "rich_message": {"html": rich_html},
+    }
+    md = _markup_dict(markup)
+    if md:
+        payload["reply_markup"] = md
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return await bot.do_api_request("editMessageText", payload)
+    except Exception as e:
+        if is_message_not_modified(e):
+            log.debug("editMessageText inline rich not modified, no-op")
+            return None
+        log.debug("editMessageText inline rich fallback | err=%r", e)
+
+    try:
+        return await bot.edit_message_text(
+            inline_message_id=inline_message_id,
+            text=plain_html,
+            reply_markup=markup,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+    except Exception as e:
+        if is_message_not_modified(e):
+            return None
+        log.debug("edit_message_text inline fallback failed | err=%r", e)
+        return None
+
+
+async def edit_inline_rich_with_media(
+    bot,
+    inline_message_id: str,
+    items: list[dict],
+    rich_html: str,
+    markup: InlineKeyboardMarkup | None = None,
+    *,
+    has_spoiler: bool = False,
+):
+    rich_message, _ = _build_rich_with_media_payload(items, rich_html, has_spoiler=has_spoiler)
+    payload: dict = {
+        "inline_message_id": inline_message_id,
+        "rich_message": rich_message,
+    }
+    md = _markup_dict(markup)
+    if md:
+        payload["reply_markup"] = md
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return await bot.do_api_request("editMessageText", payload)
+    except Exception as e:
+        if is_message_not_modified(e):
+            return None
         raise

@@ -26,7 +26,8 @@ from telegram.error import RetryAfter
 from telegram.ext import ContextTypes
 from utils.config import LOG_CHAT_ID, OWNER_ID
 from utils.menu_lock import guard_callback_owner
-
+from utils.rich_msg import edit_inline_rich, edit_inline_rich_with_media
+from utils.rich_stream import _MAX_RICH_ATTACHMENTS, edit_inline_rich_media_group
 from .constants import MAX_TG_SIZE, PREMIUM_NO_NSFW_DOMAINS, PREMIUM_ONLY_DOMAINS
 from .instagram import fetch_instagram_details, instagram_api_download, is_instagram_url
 from .keyboards import res_keyboard, tiktok_slideshow_keyboard
@@ -54,6 +55,7 @@ from .service import (
     _delete_file,
     _ensure_photo_size,
     _get_bot_name,
+    _rich_slideshow_label,
     _safe_close,
     download_non_tiktok,
     reencode_mp3,
@@ -94,18 +96,6 @@ def _prune_inline_cache():
 def _inline_cancel_keyboard(inl_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("Cancel", callback_data=f"inldl:{inl_id}:cancel")]
-    ])
-
-
-def _inline_album_keyboard(inl_id: str, idx: int, total: int) -> InlineKeyboardMarkup:
-    prev_idx = (idx - 1) % total
-    next_idx = (idx + 1) % total
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("<", callback_data=f"inldl:{inl_id}:alb:{prev_idx}"),
-            InlineKeyboardButton(f"{idx + 1}/{total}", callback_data=f"inldl:{inl_id}:alb:noop"),
-            InlineKeyboardButton(">", callback_data=f"inldl:{inl_id}:alb:{next_idx}"),
-        ]
     ])
 
 
@@ -193,43 +183,58 @@ async def _edit_inline_text(bot, inline_msg_id: str, text: str, reply_markup=Non
 
 async def _upload_via_log_chat(bot, kind: str, file_path: str, caption: str = "", thumb_path: str | None = None, meta: dict | None = None, title: str = "", performer: str = "", filename: str = "", has_spoiler: bool = False) -> str:
     if not LOG_CHAT_ID:
-        raise RuntimeError("LOG_CHAT_ID is not configured for inline upload fallback")
+        raise RuntimeError("LOG_CHAT_ID is not configured for inline upload")
     meta = meta or {}
     sent = None
     fh = open(file_path, "rb")
     thumb_fh = open(thumb_path, "rb") if thumb_path and os.path.exists(thumb_path) else None
     try:
-        if kind == "photo":
-            sent = await bot.send_photo(chat_id=LOG_CHAT_ID, photo=fh, caption=caption, parse_mode="HTML", disable_notification=True, has_spoiler=has_spoiler)
-            fid = sent.photo[-1].file_id
-        elif kind == "audio":
-            sent = await bot.send_audio(chat_id=LOG_CHAT_ID, audio=fh, title=title[:64], performer=performer, filename=filename, thumbnail=thumb_fh, disable_notification=True)
-            fid = sent.audio.file_id
-        elif kind == "animation":
-            kwargs = {"chat_id": LOG_CHAT_ID, "animation": fh, "caption": caption, "parse_mode": "HTML", "disable_notification": True, "has_spoiler": has_spoiler}
-            if meta.get("duration"):
-                kwargs["duration"] = int(meta["duration"])
-            if meta.get("width"):
-                kwargs["width"] = int(meta["width"])
-            if meta.get("height"):
-                kwargs["height"] = int(meta["height"])
-            if thumb_fh:
-                kwargs["thumbnail"] = thumb_fh
-            sent = await bot.send_animation(**kwargs)
-            fid = sent.animation.file_id
-        else:
-            kwargs = {"chat_id": LOG_CHAT_ID, "video": fh, "caption": caption, "parse_mode": "HTML", "supports_streaming": True, "disable_notification": True, "has_spoiler": has_spoiler}
-            if meta.get("duration"):
-                kwargs["duration"] = int(meta["duration"])
-            if meta.get("width"):
-                kwargs["width"] = int(meta["width"])
-            if meta.get("height"):
-                kwargs["height"] = int(meta["height"])
-            if thumb_fh:
-                kwargs["thumbnail"] = thumb_fh
-            sent = await bot.send_video(**kwargs)
-            fid = sent.video.file_id
-        return fid
+        while True:
+            try:
+                if kind == "photo":
+                    sent = await bot.send_photo(chat_id=LOG_CHAT_ID, photo=fh, caption=caption, parse_mode="HTML", disable_notification=True, has_spoiler=has_spoiler)
+                    return sent.photo[-1].file_id
+                if kind == "audio":
+                    kwargs = {"chat_id": LOG_CHAT_ID, "audio": fh, "title": title[:64], "performer": performer, "filename": filename, "disable_notification": True}
+                    if thumb_fh:
+                        kwargs["thumbnail"] = thumb_fh
+                    sent = await bot.send_audio(**kwargs)
+                    return sent.audio.file_id
+                if kind == "animation":
+                    kwargs = {"chat_id": LOG_CHAT_ID, "animation": fh, "caption": caption, "parse_mode": "HTML", "disable_notification": True, "has_spoiler": has_spoiler}
+                    if meta.get("duration"):
+                        kwargs["duration"] = int(meta["duration"])
+                    if meta.get("width"):
+                        kwargs["width"] = int(meta["width"])
+                    if meta.get("height"):
+                        kwargs["height"] = int(meta["height"])
+                    if thumb_fh:
+                        kwargs["thumbnail"] = thumb_fh
+                    sent = await bot.send_animation(**kwargs)
+                    return sent.animation.file_id
+                kwargs = {"chat_id": LOG_CHAT_ID, "video": fh, "caption": caption, "parse_mode": "HTML", "supports_streaming": True, "disable_notification": True, "has_spoiler": has_spoiler}
+                if meta.get("duration"):
+                    kwargs["duration"] = int(meta["duration"])
+                if meta.get("width"):
+                    kwargs["width"] = int(meta["width"])
+                if meta.get("height"):
+                    kwargs["height"] = int(meta["height"])
+                if thumb_fh:
+                    kwargs["thumbnail"] = thumb_fh
+                sent = await bot.send_video(**kwargs)
+                return sent.video.file_id
+            except RetryAfter as e:
+                wait = max(int(getattr(e, "retry_after", 3)), 1)
+                await asyncio.sleep(wait + 1)
+                try:
+                    fh.seek(0)
+                except OSError:
+                    pass
+                if thumb_fh:
+                    try:
+                        thumb_fh.seek(0)
+                    except OSError:
+                        pass
     finally:
         _safe_close(fh, f"inline log {kind}", LOG_CHAT_ID)
         _safe_close(thumb_fh, f"inline log {kind} thumb", LOG_CHAT_ID)
@@ -238,7 +243,6 @@ async def _upload_via_log_chat(bot, kind: str, file_path: str, caption: str = ""
                 await bot.delete_message(chat_id=LOG_CHAT_ID, message_id=sent.message_id)
             except Exception:
                 pass
-
 
 def _build_input_media(kind: str, media_ref, caption: str = "", meta: dict | None = None, thumb=None, has_spoiler: bool = False):
     meta = meta or {}
@@ -278,58 +282,99 @@ def _build_input_media(kind: str, media_ref, caption: str = "", meta: dict | Non
     return InputMediaVideo(**kwargs)
 
 
+async def _upload_items_for_inline(bot, items: list[dict], has_spoiler: bool = False) -> list[dict]:
+    uploaded = []
+    for it in items:
+        p = it.get("path")
+        if not p or not os.path.exists(p):
+            continue
+        raw_kind = str(it.get("type") or "").strip().lower()
+        kind = "animation" if raw_kind == "animation" else detect_media_type(p)
+        if kind not in ("photo", "video", "animation"):
+            continue
+        if kind == "photo":
+            p = await _ensure_photo_size(p)
+            it["path"] = p
+        item_meta = dict(it.get("meta") or {})
+        thumb_path = it.get("thumb")
+        if kind in ("video", "animation"):
+            if not (item_meta.get("width") and item_meta.get("height")):
+                probed = await asyncio.to_thread(video_meta, p)
+                if isinstance(probed, dict):
+                    item_meta.update({k: v for k, v in probed.items() if v and not item_meta.get(k)})
+            if not thumb_path or not os.path.exists(thumb_path):
+                thumb_path = await asyncio.to_thread(make_video_thumbnail, p)
+                it["thumb"] = thumb_path
+        item_spoiler = bool(has_spoiler or it.get("has_spoiler"))
+        fid = await _upload_via_log_chat(bot, kind, p, caption="", thumb_path=thumb_path, meta=item_meta, has_spoiler=item_spoiler)
+        uploaded.append({"type": kind, "file_id": fid, "path": fid, "has_spoiler": item_spoiler, "meta": item_meta})
+    return uploaded
+
+
 async def _deliver_inline_media(bot, inline_msg_id: str, path, fmt_key: str, inl_id: str, entry: dict, caption_override: str | None = None, has_spoiler: bool = False):
     bot_name = await _get_bot_name(bot)
     if isinstance(path, dict) and path.get("items"):
-        raw_items = [it for it in (path.get("items") or []) if isinstance(it, dict) and it.get("path") and os.path.exists(it.get("path"))]
-        if not raw_items:
+        all_items = [it for it in (path.get("items") or []) if isinstance(it, dict) and it.get("path") and os.path.exists(it.get("path"))]
+        if not all_items:
             raise RuntimeError("Album result is empty")
-        if len(raw_items) == 1:
-            it = raw_items[0]
-            single = {"path": it.get("path"), "title": path.get("title"), "thumb": it.get("thumb"), "meta": it.get("meta"), "is_animation": it.get("type") == "animation"}
+        album_items = [it for it in all_items if it.get("type") != "animation"]
+        anim_items = [it for it in all_items if it.get("type") == "animation"]
+        if not album_items and anim_items:
+            it = anim_items[0]
+            single = {"path": it.get("path"), "title": path.get("title"), "thumb": it.get("thumb"), "meta": it.get("meta"), "is_animation": True}
+            return await _deliver_inline_media(bot, inline_msg_id, single, fmt_key, inl_id, entry, caption_override=caption_override, has_spoiler=has_spoiler or bool(it.get("has_spoiler")))
+        if len(album_items) == 1:
+            it = album_items[0]
+            single = {"path": it.get("path"), "title": path.get("title"), "thumb": it.get("thumb"), "meta": it.get("meta"), "is_animation": False}
             return await _deliver_inline_media(bot, inline_msg_id, single, fmt_key, inl_id, entry, caption_override=caption_override, has_spoiler=has_spoiler or bool(it.get("has_spoiler")))
 
-        title = (path.get("title") or "Media").strip() or "Media"
-        caption = caption_override if caption_override is not None else _build_safe_photo_caption(title, bot_name)
-        uploaded = []
+        title = (path.get("title") or "").strip()
+        source = str(path.get("source") or "").strip()
+        rich_items = album_items[:_MAX_RICH_ATTACHMENTS]
         try:
-            for it in raw_items:
-                p = it.get("path")
-                raw_kind = str(it.get("type") or "").strip().lower()
-                kind = "animation" if raw_kind == "animation" else detect_media_type(p)
-                if kind not in ("photo", "video", "animation"):
-                    continue
-                if kind == "photo":
-                    p = await _ensure_photo_size(p)
-                    it["path"] = p
-                item_meta = dict(it.get("meta") or {})
-                thumb_path = it.get("thumb")
-                if kind == "video":
-                    if not (item_meta.get("width") and item_meta.get("height")):
-                        probed = await asyncio.to_thread(video_meta, p)
-                        if isinstance(probed, dict):
-                            item_meta.update({k: v for k, v in probed.items() if v and not item_meta.get(k)})
-                    if not thumb_path or not os.path.exists(thumb_path):
-                        thumb_path = await asyncio.to_thread(make_video_thumbnail, p)
-                        it["thumb"] = thumb_path
-                item_spoiler = bool(has_spoiler or it.get("has_spoiler"))
-                fid = await _upload_via_log_chat(bot, kind, p, caption="", thumb_path=thumb_path, meta=item_meta, has_spoiler=item_spoiler)
-                uploaded.append({"type": kind, "file_id": fid, "has_spoiler": item_spoiler, "meta": item_meta})
+            uploaded = await _upload_items_for_inline(bot, rich_items, has_spoiler=has_spoiler)
         finally:
-            for it in raw_items:
+            for it in all_items:
                 await _delete_file(it.get("path"), "inline album")
                 if it.get("thumb"):
                     await _delete_file(it.get("thumb"), "inline album thumb")
 
         if not uploaded:
             raise RuntimeError("No valid media items in album")
-        entry["album_items"] = uploaded
-        entry["album_caption"] = caption
-        first = uploaded[0]
-        media_obj = _build_input_media(first["type"], first["file_id"], caption=caption, meta=first.get("meta"), has_spoiler=first["has_spoiler"])
-        markup = _inline_album_keyboard(inl_id, 0, len(uploaded)) if len(uploaded) > 1 else None
-        await bot.edit_message_media(inline_message_id=inline_msg_id, media=media_obj, reply_markup=markup)
-        return
+
+        caption = caption_override if caption_override is not None else (title or _rich_slideshow_label(fmt_key, source))
+        credit = f"🪄 Powered by {bot_name or 'Bot'}"
+        try:
+            try:
+                await edit_inline_rich_media_group(
+                    bot=bot,
+                    inline_message_id=inline_msg_id,
+                    items=uploaded,
+                    caption=caption,
+                    credit=credit,
+                )
+                return
+            except Exception as rich_err:
+                if len(uploaded) > 10:
+                    log.info("Inline rich album >10 retry with 10 items | id=%s err=%r", inl_id, rich_err)
+                    await edit_inline_rich_media_group(
+                        bot=bot,
+                        inline_message_id=inline_msg_id,
+                        items=uploaded[:10],
+                        caption=caption,
+                        credit=credit,
+                    )
+                    return
+                raise
+        except Exception as rich_err:
+            log.warning("Inline rich album failed, falling back to first media item | id=%s err=%r", inl_id, rich_err)
+            first = uploaded[0]
+            fb_caption = caption_override if caption_override is not None else _build_safe_photo_caption(title or caption, bot_name)
+            await bot.edit_message_media(
+                inline_message_id=inline_msg_id,
+                media=_build_input_media(first["type"], first["file_id"], caption=fb_caption, meta=first.get("meta"), has_spoiler=first["has_spoiler"]),
+            )
+            return
 
     meta = path if isinstance(path, dict) else {"path": path, "title": None}
     file_path = meta.get("path")
@@ -354,18 +399,8 @@ async def _deliver_inline_media(bot, inline_msg_id: str, path, fmt_key: str, inl
                 artist=artist_name,
             )
             audio_meta = {"title": caption_text, "performer": artist_name}
-            caption = caption_override if caption_override is not None else _build_safe_caption(caption_text, bot_name)
-            fh = open(fixed_audio, "rb")
-            thumb_fh = open(cover_path, "rb") if cover_path and os.path.exists(cover_path) else None
+            caption = caption_override if caption_override is not None else ""
             try:
-                media_obj = _build_input_media("audio", fh, caption=caption, meta=audio_meta, thumb=thumb_fh)
-                await bot.edit_message_media(inline_message_id=inline_msg_id, media=media_obj)
-            except Exception as direct_err:
-                log.info("Direct inline audio edit failed, uploading via LOG_CHAT_ID | err=%r", direct_err)
-                _safe_close(fh, "inline audio", inline_msg_id)
-                _safe_close(thumb_fh, "inline audio thumb", inline_msg_id)
-                fh = None
-                thumb_fh = None
                 fid = await _upload_via_log_chat(
                     bot, "audio", fixed_audio, caption=caption, thumb_path=cover_path,
                     title=caption_text, performer=artist_name, filename=f"{sanitize_filename(caption_text, 50)}.mp3",
@@ -375,8 +410,6 @@ async def _deliver_inline_media(bot, inline_msg_id: str, path, fmt_key: str, inl
                     media=_build_input_media("audio", fid, caption=caption, meta=audio_meta),
                 )
             finally:
-                _safe_close(fh, "inline audio", inline_msg_id)
-                _safe_close(thumb_fh, "inline audio thumb", inline_msg_id)
                 if cover_path:
                     await _delete_file(cover_path, "inline audio cover")
             return
@@ -384,23 +417,11 @@ async def _deliver_inline_media(bot, inline_msg_id: str, path, fmt_key: str, inl
         if media_type == "photo":
             file_path = await _ensure_photo_size(file_path)
             caption = caption_override if caption_override is not None else _build_safe_photo_caption(caption_text, bot_name)
-            fh = open(file_path, "rb")
-            try:
-                await bot.edit_message_media(
-                    inline_message_id=inline_msg_id,
-                    media=_build_input_media("photo", fh, caption=caption, has_spoiler=has_spoiler),
-                )
-            except Exception as direct_err:
-                log.info("Direct inline photo edit failed, uploading via LOG_CHAT_ID | err=%r", direct_err)
-                _safe_close(fh, "inline photo", inline_msg_id)
-                fh = None
-                fid = await _upload_via_log_chat(bot, "photo", file_path, caption=caption, has_spoiler=has_spoiler)
-                await bot.edit_message_media(
-                    inline_message_id=inline_msg_id,
-                    media=_build_input_media("photo", fid, caption=caption, has_spoiler=has_spoiler),
-                )
-            finally:
-                _safe_close(fh, "inline photo", inline_msg_id)
+            fid = await _upload_via_log_chat(bot, "photo", file_path, caption=caption, has_spoiler=has_spoiler)
+            await bot.edit_message_media(
+                inline_message_id=inline_msg_id,
+                media=_build_input_media("photo", fid, caption=caption, has_spoiler=has_spoiler),
+            )
             return
 
         if media_type == "video":
@@ -416,27 +437,13 @@ async def _deliver_inline_media(bot, inline_msg_id: str, path, fmt_key: str, inl
                 )
             kind = "animation" if isinstance(meta, dict) and meta.get("is_animation") else "video"
             caption = caption_override if caption_override is not None else _build_safe_caption(caption_text, bot_name)
-            fh = open(file_path, "rb")
-            thumb_fh = open(thumb_path, "rb") if thumb_path and os.path.exists(thumb_path) else None
             try:
-                await bot.edit_message_media(
-                    inline_message_id=inline_msg_id,
-                    media=_build_input_media(kind, fh, caption=caption, meta=meta_video, thumb=thumb_fh, has_spoiler=has_spoiler),
-                )
-            except Exception as direct_err:
-                log.info("Direct inline video edit failed, uploading via LOG_CHAT_ID | err=%r", direct_err)
-                _safe_close(fh, "inline video", inline_msg_id)
-                _safe_close(thumb_fh, "inline video thumb", inline_msg_id)
-                fh = None
-                thumb_fh = None
                 fid = await _upload_via_log_chat(bot, kind, file_path, caption=caption, thumb_path=thumb_path, meta=meta_video, has_spoiler=has_spoiler)
                 await bot.edit_message_media(
                     inline_message_id=inline_msg_id,
                     media=_build_input_media(kind, fid, caption=caption, meta=meta_video, has_spoiler=has_spoiler),
                 )
             finally:
-                _safe_close(fh, "inline video", inline_msg_id)
-                _safe_close(thumb_fh, "inline video thumb", inline_msg_id)
                 await _delete_file(thumb_path, "inline thumbnail")
             return
 
@@ -446,13 +453,13 @@ async def _deliver_inline_media(bot, inline_msg_id: str, path, fmt_key: str, inl
             await _delete_file(fixed_audio, "inline temp audio")
         await _delete_file(file_path, "inline download")
 
-
 async def _run_inline_details(context: ContextTypes.DEFAULT_TYPE, inl_id: str, entry: dict):
     from .router import (
         _DL_GLOBAL_SEM,
         _adult_block_text,
         _cleanup_download_result,
         _get_user_sem,
+        _normalize_details_media_items,
         _platform_label,
         TIKTOK_LOCK,
     )
@@ -467,74 +474,105 @@ async def _run_inline_details(context: ContextTypes.DEFAULT_TYPE, inl_id: str, e
     await _edit_inline_text(bot, inline_msg_id, f"<b>Inspecting {html.escape(platform)} metadata...</b>", reply_markup=_inline_cancel_keyboard(inl_id))
     has_media = True
     raw_data = None
-    try:
-        if is_tiktok(url):
-            raw_data, _, plain_html = await fetch_tiktok_details(url)
-        elif is_x_url(url):
-            raw_data, _, plain_html, has_media = await fetch_twitter_details(url, user_id=user_id, chat_id=0, chat_type=chat_type, strict_adult=True)
-        elif is_reddit_url(url):
-            raw_data, _, plain_html, has_media = await fetch_reddit_details(url, user_id=user_id, chat_id=0, chat_type=chat_type, strict_adult=True)
-        elif is_pinterest_url(url):
-            raw_data, _, plain_html, has_media = await fetch_pinterest_details(url)
-        elif is_instagram_url(url):
-            raw_data, _, plain_html, has_media = await fetch_instagram_details(url)
-        elif is_threads_url(url):
-            raw_data, _, plain_html, has_media = await fetch_threads_details(url)
-        else:
-            raise RuntimeError("Unsupported platform for --details")
-    except AdultContentNotAllowed as e:
-        return await _edit_inline_text(bot, inline_msg_id, _adult_block_text(e.reason))
-    except Exception as e:
-        log.warning("Inline details fetch failed | platform=%s stage=details url=%s err=%r", platform, url, e)
-        return await _edit_inline_text(bot, inline_msg_id, f"<b>Failed to fetch {html.escape(platform)} details:</b> <code>{html.escape(str(e)[:500])}</code>")
-
-    if entry.get("cancelled"):
-        return
-
-    if not has_media:
-        return await _edit_inline_text(bot, inline_msg_id, plain_html[:4096])
-
-    await _edit_inline_text(bot, inline_msg_id, f"<b>Downloading {html.escape(platform)} media...</b>", reply_markup=_inline_cancel_keyboard(inl_id))
-    fmt_key = "video"
     res = None
     try:
-        async with _DL_GLOBAL_SEM:
-            sem = _get_user_sem(user_id)
-            async with sem:
-                if is_tiktok(url):
-                    image_post = (raw_data or {}).get("imagePost") or (raw_data or {}).get("image_post") or {}
-                    is_slide = isinstance(image_post, dict) and bool(image_post.get("images"))
-                    if is_slide:
-                        slide_pref = str(get_user_settings(user_id).get("tiktok_slideshow") or "ask").lower()
-                        fmt_key = "slideshow_video" if slide_pref == "video" else "slideshow_images"
-                    else:
-                        fmt_key = "mp4"
-                    async with TIKTOK_LOCK:
-                        res = await tiktok_download(url, bot, 0, None, fmt_key=fmt_key, metadata_ready=True)
-                elif is_instagram_url(url):
-                    res = await instagram_api_download(url, "video", bot, 0, None, metadata_ready=True)
-                elif is_x_url(url):
-                    res = await twitter_scrape_download(url, "video", bot, 0, None, metadata_ready=True, user_id=user_id, chat_type=chat_type, strict_adult=True, prefetched=raw_data)
-                elif is_reddit_url(url):
-                    res = await reddit_scrape_download(url, "video", bot, 0, None, metadata_ready=True, user_id=user_id, chat_type=chat_type, strict_adult=True, prefetched=raw_data)
-                elif is_pinterest_url(url):
-                    res = await pinterest_scrape_download(url, "video", bot, 0, None, metadata_ready=True, prefetched=raw_data)
-                elif is_threads_url(url):
-                    res = await threads_scrape_download(url, "video", bot, 0, None, metadata_ready=True, prefetched=raw_data)
+        try:
+            if is_tiktok(url):
+                raw_data, rich_html, plain_html = await fetch_tiktok_details(url)
+            elif is_x_url(url):
+                raw_data, rich_html, plain_html, has_media = await fetch_twitter_details(url, user_id=user_id, chat_id=0, chat_type=chat_type, strict_adult=True)
+            elif is_reddit_url(url):
+                raw_data, rich_html, plain_html, has_media = await fetch_reddit_details(url, user_id=user_id, chat_id=0, chat_type=chat_type, strict_adult=True)
+            elif is_pinterest_url(url):
+                raw_data, rich_html, plain_html, has_media = await fetch_pinterest_details(url)
+            elif is_instagram_url(url):
+                raw_data, rich_html, plain_html, has_media = await fetch_instagram_details(url)
+            elif is_threads_url(url):
+                raw_data, rich_html, plain_html, has_media = await fetch_threads_details(url)
+            else:
+                raise RuntimeError("Unsupported platform for --details")
+        except AdultContentNotAllowed as e:
+            return await _edit_inline_text(bot, inline_msg_id, _adult_block_text(e.reason))
+        except Exception as e:
+            log.warning("Inline details fetch failed | platform=%s stage=details url=%s err=%r", platform, url, e)
+            return await _edit_inline_text(bot, inline_msg_id, f"<b>Failed to fetch {html.escape(platform)} details:</b> <code>{html.escape(str(e)[:500])}</code>")
+
         if entry.get("cancelled"):
             return
+
+        if not has_media:
+            return await edit_inline_rich(bot, inline_msg_id, rich_html=rich_html, plain_html=plain_html[:4096])
+
+        await _edit_inline_text(bot, inline_msg_id, f"<b>Downloading {html.escape(platform)} media...</b>", reply_markup=_inline_cancel_keyboard(inl_id))
+        fmt_key = "video"
+        try:
+            async with _DL_GLOBAL_SEM:
+                sem = _get_user_sem(user_id)
+                async with sem:
+                    if is_tiktok(url):
+                        image_post = (raw_data or {}).get("imagePost") or (raw_data or {}).get("image_post") or {}
+                        is_slide = isinstance(image_post, dict) and bool(image_post.get("images"))
+                        if is_slide:
+                            slide_pref = str(get_user_settings(user_id).get("tiktok_slideshow") or "ask").lower()
+                            fmt_key = "slideshow_video" if slide_pref == "video" else "slideshow_images"
+                        else:
+                            fmt_key = "mp4"
+                        async with TIKTOK_LOCK:
+                            res = await tiktok_download(url, bot, 0, None, fmt_key=fmt_key, metadata_ready=True)
+                    elif is_instagram_url(url):
+                        res = await instagram_api_download(url, "video", bot, 0, None, metadata_ready=True)
+                    elif is_x_url(url):
+                        res = await twitter_scrape_download(url, "video", bot, 0, None, metadata_ready=True, user_id=user_id, chat_type=chat_type, strict_adult=True, prefetched=raw_data)
+                    elif is_reddit_url(url):
+                        res = await reddit_scrape_download(url, "video", bot, 0, None, metadata_ready=True, user_id=user_id, chat_type=chat_type, strict_adult=True, prefetched=raw_data)
+                    elif is_pinterest_url(url):
+                        res = await pinterest_scrape_download(url, "video", bot, 0, None, metadata_ready=True, prefetched=raw_data)
+                    elif is_threads_url(url):
+                        res = await threads_scrape_download(url, "video", bot, 0, None, metadata_ready=True, prefetched=raw_data)
+        except AdultContentNotAllowed as e:
+            return await _edit_inline_text(bot, inline_msg_id, _adult_block_text(e.reason))
+        except Exception as dl_err:
+            log.warning("Inline details download failed, sending metadata only | url=%s err=%r", url, dl_err)
+            await _cleanup_download_result(res)
+            res = None
+            note = html.escape(str(dl_err))
+            rich_html = f"<aside>Media download failed: {note}</aside>" + rich_html
+            plain_html = f"<i>Media download failed: {note}</i>\n\n" + plain_html
+
+        if entry.get("cancelled"):
+            return
+
+        if not res:
+            return await edit_inline_rich(bot, inline_msg_id, rich_html=rich_html, plain_html=plain_html[:4096])
+
         res = await prepare_download_result_for_send(res, fmt_key=fmt_key)
-        caption = _truncate_html_caption(plain_html, 1024)
+        media_items = await _normalize_details_media_items(res, has_spoiler=False)
+        if not media_items:
+            return await edit_inline_rich(bot, inline_msg_id, rich_html=rich_html, plain_html=plain_html[:4096])
+
         await _edit_inline_text(bot, inline_msg_id, f"<b>Uploading {html.escape(platform)} media...</b>")
-        await _deliver_inline_media(bot, inline_msg_id, res, fmt_key, inl_id, entry, caption_override=caption)
-    except AdultContentNotAllowed as e:
-        await _edit_inline_text(bot, inline_msg_id, _adult_block_text(e.reason))
+        primary_items = media_items[:10]
+        try:
+            uploaded_items = await _upload_items_for_inline(bot, primary_items, has_spoiler=False)
+            if not uploaded_items:
+                raise RuntimeError("No valid media items uploaded for details")
+            await edit_inline_rich_with_media(
+                bot=bot,
+                inline_message_id=inline_msg_id,
+                items=uploaded_items,
+                rich_html=rich_html,
+                has_spoiler=False,
+            )
+        except Exception as rich_err:
+            log.warning("edit_inline_rich_with_media failed, falling back to plain caption | url=%s err=%r", url, rich_err)
+            caption = _truncate_html_caption(plain_html, 1024)
+            await _deliver_inline_media(bot, inline_msg_id, res, fmt_key, inl_id, entry, caption_override=caption)
     except Exception as e:
-        log.warning("Inline details download failed | platform=%s stage=details_dl url=%s err=%r", platform, url, e)
+        log.warning("Inline details failed | platform=%s stage=details_dl url=%s err=%r", platform, url, e)
         await _edit_inline_text(bot, inline_msg_id, f"<b>Download failed ({html.escape(platform)})</b>\n\n<code>{html.escape(str(e)[:1000])}</code>")
     finally:
+        INLINE_CACHE.pop(inl_id, None)
         await _cleanup_download_result(res)
-
 
 async def start_inline_dl(context: ContextTypes.DEFAULT_TYPE, inl_id: str, entry: dict, *, fmt_key: str | None = None, format_id: str | None = None, has_audio: bool = False, engine: str | None = None, known_size: int = 0, skip_picker: bool = False):
     from .router import (
@@ -563,8 +601,8 @@ async def start_inline_dl(context: ContextTypes.DEFAULT_TYPE, inl_id: str, entry
     if not skip_picker:
         wait_time = _check_and_consume_limit(user_id)
         if wait_time > 0:
+            INLINE_CACHE.pop(inl_id, None)
             return await _edit_inline_text(bot, inline_msg_id, f"You are not a premium user. Please wait for a {wait_time}s cooldown.")
-
     if entry.get("is_details") and not skip_picker:
         return await _run_inline_details(context, inl_id, entry)
 
@@ -588,8 +626,10 @@ async def start_inline_dl(context: ContextTypes.DEFAULT_TYPE, inl_id: str, entry
             await _edit_inline_text(bot, inline_msg_id, _metadata_status(url), reply_markup=_inline_cancel_keyboard(inl_id))
             res_list, reason = await get_resolutions_detailed(url, engine=matched_eng)
             if entry.get("cancelled"):
+                INLINE_CACHE.pop(inl_id, None)
                 return
             if not res_list:
+                INLINE_CACHE.pop(inl_id, None)
                 msg = f"Unable to get resolutions.\n\n<code>{html.escape(str(reason))}</code>" if reason else "No valid resolutions available."
                 return await _edit_inline_text(bot, inline_msg_id, msg)
             res_map = {}
@@ -631,6 +671,7 @@ async def start_inline_dl(context: ContextTypes.DEFAULT_TYPE, inl_id: str, entry
                 }
                 return await _edit_inline_text(bot, inline_msg_id, "<b>Select resolution</b>", reply_markup=res_keyboard(dl_id, res_list))
 
+    waiting_picker = False
     await _edit_inline_text(bot, inline_msg_id, f"<b>Downloading {html.escape(platform)}...</b>", reply_markup=_inline_cancel_keyboard(inl_id))
     path = None
     current_stage = "scrape"
@@ -664,6 +705,7 @@ async def start_inline_dl(context: ContextTypes.DEFAULT_TYPE, inl_id: str, entry
                                     "ts": time.time(),
                                 }
                                 has_aud = bool(media.get("music_url") or media.get("music_urls"))
+                                waiting_picker = True
                                 return await _edit_inline_text(
                                     bot,
                                     inline_msg_id,
@@ -712,8 +754,9 @@ async def start_inline_dl(context: ContextTypes.DEFAULT_TYPE, inl_id: str, entry
         else:
             await _edit_inline_text(bot, inline_msg_id, f"<b>Download failed ({html.escape(platform)})</b>\n\n<code>{public_err}</code>")
     finally:
+        if not waiting_picker:
+            INLINE_CACHE.pop(inl_id, None)
         await _cleanup_download_result(path)
-
 
 async def inline_dl_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from .router import _platform_label, _split_details_tokens, _supports_details
@@ -900,40 +943,6 @@ async def inline_dl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     _, inl_id, action = parts[0], parts[1], parts[2]
     entry = INLINE_CACHE.get(inl_id)
-
-    if action == "alb":
-        idx_raw = parts[3] if len(parts) > 3 else ""
-        if idx_raw == "noop":
-            return await q.answer()
-        if not entry or not entry.get("album_items"):
-            return await q.answer("Album expired.", show_alert=True)
-        try:
-            idx = int(idx_raw)
-        except ValueError:
-            return await q.answer()
-        items = entry["album_items"]
-        idx = idx % len(items)
-        item = items[idx]
-        await q.answer()
-        caption = entry.get("album_caption") or ""
-        media_obj = _build_input_media(
-            item["type"],
-            item["file_id"],
-            caption=caption,
-            meta=item.get("meta"),
-            has_spoiler=bool(item.get("has_spoiler")),
-        )
-        try:
-            await context.bot.edit_message_media(
-                inline_message_id=q.inline_message_id,
-                media=media_obj,
-                reply_markup=_inline_album_keyboard(inl_id, idx, len(items)),
-            )
-        except Exception as e:
-            if "message is not modified" not in str(e).lower():
-                log.debug("Inline album page switch failed | id=%s idx=%s err=%r", inl_id, idx, e)
-        return
-
     if not await guard_callback_owner(q, session_data=entry, alert_text="This download does not belong to you."):
         return
     if not entry:
@@ -944,11 +953,11 @@ async def inline_dl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if action == "cancel":
         entry["cancelled"] = True
+        INLINE_CACHE.pop(inl_id, None)
         await q.answer("Cancelled.")
         if q.inline_message_id:
             await _edit_inline_text(context.bot, q.inline_message_id, "Cancelled.")
         return
-
     if action == "go":
         if entry.get("started"):
             return await q.answer("Download already in progress...")
