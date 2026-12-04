@@ -10,7 +10,7 @@ from utils.config import LOG_CHAT_ID
 from utils import ai_memory, groq_memory
 from handlers import welcome
 from handlers.nsfw import nsfw_db_init
-from handlers.backup import start_auto_backup
+from handlers.backup import start_auto_backup, stop_auto_backup
 from database import premium
 from handlers import caca
 from handlers.dl.sweeper import start_downloads_sweeper
@@ -23,7 +23,7 @@ def _log_background_result(task: asyncio.Task, name: str):
     try:
         task.result()
     except asyncio.CancelledError:
-        log.warning("%s cancelled", name)
+        log.debug("%s cancelled", name)
     except Exception as e:
         log.exception("%s failed | err=%r", name, e)
 
@@ -36,9 +36,11 @@ def _create_background_task(app, coro, name: str):
             task = asyncio.get_running_loop().create_task(coro)
         except RuntimeError:
             task = asyncio.create_task(coro)
+    tasks = app.bot_data.setdefault("_background_tasks", set())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
     task.add_done_callback(lambda t: _log_background_result(t, name))
     return task
-
 
 async def _startup_asupan(app):
     await asyncio.sleep(2)
@@ -156,3 +158,28 @@ async def startup_tasks(app):
     except Exception:
         log.exception("VPS initialization failed")
     log.info("✓ Startup background tasks scheduled")
+
+
+async def shutdown_background_tasks(app):
+    try:
+        await stop_auto_backup(app)
+    except Exception:
+        log.exception("Failed to stop auto backup task")
+    tasks = list(app.bot_data.get("_background_tasks", ()))
+    for task in tasks:
+        if task and not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        from handlers.asupan import fetcher as asupan_fetcher
+        refill_task = getattr(asupan_fetcher, "_DEFAULT_REFILL_TASK", None)
+        if refill_task and not refill_task.done():
+            refill_task.cancel()
+            try:
+                await refill_task
+            except asyncio.CancelledError:
+                pass
+        asupan_fetcher._DEFAULT_REFILL_TASK = None
+    except Exception:
+        log.exception("Failed to stop asupan refill task")

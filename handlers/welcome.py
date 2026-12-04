@@ -48,6 +48,8 @@ VERIFY_LOCK_TIMES = globals().get('VERIFY_LOCK_TIMES', {})
 VERIFY_TOKENS = globals().get('VERIFY_TOKENS', {})
 VERIFY_TOKEN_TIMES = globals().get('VERIFY_TOKEN_TIMES', {})
 BOT_INSTANCE = globals().get('BOT_INSTANCE', None)
+_CLEANUP_CACHE_TASK = globals().get("_CLEANUP_CACHE_TASK", None)
+_WELCOME_RUNNER = globals().get("_WELCOME_RUNNER", None)
 VERIFY_TIMEOUT_SECONDS = 5 * 60
 RESTORE_MAX_AGE_SECONDS = 15 * 60
 
@@ -261,8 +263,11 @@ async def _verify_timeout_worker(app, chat_id: int, user_id: int, delay: float):
     except Exception as e:
         log.warning(f"Verification timeout worker failed: {e}")
     finally:
-        current_task = PENDING_VERIFY_TASKS.get(key)
-        if current_task is asyncio.current_task():
+        try:
+            cur = asyncio.current_task()
+        except RuntimeError:
+            cur = None
+        if cur is not None and PENDING_VERIFY_TASKS.get(key) is cur:
             PENDING_VERIFY_TASKS.pop(key, None)
 
 def _schedule_verify_timeout(app, chat_id: int, user_id: int, delay: float = VERIFY_TIMEOUT_SECONDS):
@@ -950,22 +955,58 @@ async def _cleanup_caches_loop():
             log.warning(f"Cache cleanup loop error: {e}")
 
 async def start_welcome_server(bot):
-    global BOT_INSTANCE
+    global BOT_INSTANCE, _CLEANUP_CACHE_TASK, _WELCOME_RUNNER
     BOT_INSTANCE = bot
-    
-    asyncio.create_task(_cleanup_caches_loop())
-    
+
+    if _CLEANUP_CACHE_TASK is None or _CLEANUP_CACHE_TASK.done():
+        _CLEANUP_CACHE_TASK = asyncio.create_task(_cleanup_caches_loop())
+
+    if _WELCOME_RUNNER is not None:
+        try:
+            await _WELCOME_RUNNER.cleanup()
+        except Exception:
+            pass
+        _WELCOME_RUNNER = None
+
     app = web.Application()
     app.add_routes([
         web.get('/verify', web_verify_get),
         web.post('/verify', web_verify_post)
     ])
-    
+
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, WEB_HOST, WEB_PORT)
     await site.start()
+    _WELCOME_RUNNER = runner
     log.info(f"Web Verification Server running on {WEB_HOST}:{WEB_PORT}")
+
+
+async def stop_welcome_server():
+    global _CLEANUP_CACHE_TASK, _WELCOME_RUNNER
+    if _CLEANUP_CACHE_TASK is not None and not _CLEANUP_CACHE_TASK.done():
+        _CLEANUP_CACHE_TASK.cancel()
+        try:
+            await _CLEANUP_CACHE_TASK
+        except asyncio.CancelledError:
+            pass
+    _CLEANUP_CACHE_TASK = None
+
+    for task in list(PENDING_VERIFY_TASKS.values()):
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+    PENDING_VERIFY_TASKS.clear()
+
+    if _WELCOME_RUNNER is not None:
+        try:
+            await _WELCOME_RUNNER.cleanup()
+        except Exception:
+            pass
+        _WELCOME_RUNNER = None
 
 try: init_welcome_db()
 except Exception: pass

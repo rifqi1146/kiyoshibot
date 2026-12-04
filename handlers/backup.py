@@ -227,10 +227,12 @@ async def auto_backup_loop(app):
         raise
 
     finally:
-        current_task = app.bot_data.get("auto_backup_task")
-        if current_task is asyncio.current_task():
+        try:
+            cur = asyncio.current_task()
+        except RuntimeError:
+            cur = None
+        if cur is not None and app.bot_data.get("auto_backup_task") is cur:
             app.bot_data.pop("auto_backup_task", None)
-
 
 def start_auto_backup(app):
     _init_db()
@@ -247,15 +249,13 @@ def start_auto_backup(app):
 
 
 async def stop_auto_backup(app):
-    task = app.bot_data.get("auto_backup_task")
-    if not task or task.done():
-        return
-
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+    task = app.bot_data.pop("auto_backup_task", None)
+    if task and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):

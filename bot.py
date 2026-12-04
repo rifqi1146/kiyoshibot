@@ -18,11 +18,11 @@ from handlers.commands import register_commands
 from handlers.callbacks import register_callbacks
 from handlers.messages import register_messages
 from handlers.join import register_join_handlers
-from utils.startup import startup_tasks
+from utils.startup import startup_tasks, shutdown_background_tasks
 from utils.config import BOT_TOKEN
 from handlers.dl.mtproto_uploader import warmup_mtproto_uploader, shutdown_mtproto_uploader
 from handlers.dl.pyrogram_uploader import warmup_pyrogram_uploader, shutdown_pyrogram_uploader
-from handlers.welcome import start_welcome_server
+from handlers.welcome import start_welcome_server, stop_welcome_server
 
 BOT_USERNAME = None
 LOCAL_BOT_API_HOST = os.getenv("LOCAL_BOT_API_HOST", "127.0.0.1")
@@ -216,6 +216,14 @@ async def post_init(app):
 
 
 async def post_shutdown(app):
+    try:
+        await stop_welcome_server()
+    except Exception:
+        log.exception("Failed to stop welcome server")
+    try:
+        await shutdown_background_tasks(app)
+    except Exception:
+        log.exception("Failed to stop background tasks")
     try:
         await shutdown_mtproto_uploader(app)
     except Exception:
