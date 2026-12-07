@@ -464,12 +464,11 @@ connection timeout. Connections without `busy_timeout` raise
 
 | Module | Responsibility |
 |:--|:--|
-| `constants.py` | `TIERS` (`1g`/`2g`/`4g`/`8g` with instance types, fallbacks, vCPU, RAM, disk, bandwidth), 11 `OS_IMAGES`, `DURATIONS` (30d/14d/7d), `FEE_BPS` / `NASIONALPAY_FEE_BPS` (200 each) with `gateway_fee_bps()` and `ceil_to_step()`, `WARRANTY_DAYS = 7`, `normalize_tier()`, `get_tier()`, `get_os()`. |
+| `constants.py` | `TIERS` (`1g`/`2g`/`4g`/`8g` with instance types, fallbacks, vCPU, RAM, disk, bandwidth), 11 `OS_IMAGES`, `DURATIONS` (30d/14d/7d), `FEE_BPS` (200) and `KIYOSHIPAY_MIN_AMOUNT` (1), `WARRANTY_DAYS = 7`, `normalize_tier()`, `get_tier()`, `get_os()`. |
 | `aws.py` | `aws` CLI wrapper (no boto3), multi-account env injection (pops `AWS_PROFILE`/`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` then injects the account's credentials), live `list_regions()`, per-region AMI resolution and caching, network/SG resolution with auto-create, launch with subnet retry, `wait_for_ssh`, full `_describe_instance_sync` spec dump, volume enumeration, security-group create/authorize/revoke/delete, and `scan_account_instances()` over account × region with concurrency 10. |
 | `accounts.py` | DB-backed account pool. `resolve_chain(region)` returns an ordered list (explicit per-region prefs → accounts declaring the region sorted by priority → the virtual `default` account), so `launch_vps()` can fall through on capacity/quota errors. `discover_account_regions()` probes each candidate region. |
 | `account_cmd.py` | `/addawsaccount` (panel, staged flow, or one-line) and `/delawsaccount`. Credentials always verified with `sts get-caller-identity` before being written; the message containing the secret is deleted from the chat. |
-| `gateway.py` | Thin NasionalPay wrapper for `/vps` (`create_qris`, `check_payment`, `qr_url`, DB-backed `qr_url` per invoice) with gateway logging. |
-| `service.py` | Invoice polling (15 s), atomic claim, provisioning, QRIS creation through `gateway`, `gross_for()` fee gross-up, and the cached account scan (`SCAN_CACHE_TTL = 300`, `asyncio.Lock`, `invalidate_account_scan()`). |
+| `service.py` | Invoice polling (15 s), atomic claim, provisioning, QRIS creation/check/cancel through `utils/kiyoshipay.py`, fee gross-up, and the cached account scan (`SCAN_CACHE_TTL = 300`, `asyncio.Lock`, `invalidate_account_scan()`). |
 | `firewall.py` | Per-server security group UI under the `fwr:` prefix, reply-scoped custom port input, protected port 22, automatic SG creation/attachment for pre-existing instances. |
 | `render.py` | Every Rich screen and keyboard (including `confirm_content()` / `confirm_keyboard()` for the pre-purchase check), `merge_with_live()`, `_price_for()`, `_charged_amounts()`, and the `GRANT_STATE` store. |
 | `rich.py` | `send_rich(bot, chat_id, reply_to, rich_html, plain_html, markup)` and `edit_rich(...)` with plain-HTML fallback. |
@@ -526,9 +525,9 @@ with Poppins), `runtime_info.py`, `system_info.py`, `diagnostics.py`
 
 | Module | Responsibility |
 |:--|:--|
-| `buypremium.py` | Dynamic QRIS checkout through NasionalPay, local QR rendering with `qrcode`, 15-second polling with a hard 5-minute deadline, and manual refresh. |
+| `buypremium.py` | Dynamic QRIS checkout through Kiyoshi Payment, local QR rendering with `qrcode`, `Pay on Website` link, 15-second polling with a hard 5-minute deadline, and manual refresh. |
 | `notify.py` | Owner transaction feed: one template for every product (`premium`, `caca`, `vps`) and every event (`new`, `success`, `expired`, `cancelled`, `failed`), delivered to all `BOT_OWNER_ID` entries. |
-| `__init__.py` | Re-exports the NasionalPay client surface (`create_qris`, `check_payment`, `configured`, `balance`, `verify_webhook`, `NasionalPayError`). |
+| `__init__.py` | Re-exports the Kiyoshi Payment client surface (`create_qris`, `check_payment`, `fetch_payment`, `cancel_payment`, `configured`, `verify_webhook`, `KiyoshiPayError`). |
 
 ### Explorer UI packages
 
@@ -578,7 +577,7 @@ Each follows the same file set: `constants.py`, `state.py`, `scraper.py`,
 | `rich_search.py` | `build_search_content()` — the shared compact search table (`#`/`Title`/`Info`) with `Prev`/`Back`/`Close`/`Next`, used by every search explorer. |
 | `rich_stream.py` | Streaming draft updater for AI answers. |
 | `scrapling_browser.py` | Singleton `StealthySession` on a single-worker thread pool, cookie store, `warmup_browser`, `close_browser`, session recycling on failure. |
-| `nasionalpay.py` | NasionalPay QRIS client (`aiohttp`, Store Key in the JSON body): `create_qris`, `check_payment`, `balance`, `verify_webhook` (HMAC-SHA256), string-amount and UTC-timestamp normalization, retry on 429/5xx. |
+| `kiyoshipay.py` | Kiyoshi Payment QRIS client (`aiohttp`, `X-API-Key` header + `Idempotency-Key`): `create_qris`, `check_payment`, `fetch_payment`, `cancel_payment`, `verify_webhook` (`v1=` HMAC-SHA256), epoch-ms normalization, retry on 429/5xx. |
 | `http.py` | Shared `aiohttp` session with tuned timeouts and pool limits; `get_http_session`, `close_http_session`. |
 | `firecrawl.py` | `web_search` (fast/content depth) and `read_url`. |
 | `jina.py` | `s.jina.ai` SERP and `r.jina.ai` reader fallback. |
@@ -936,7 +935,7 @@ changes expiry only, never credit count.
 - Fulfilment uses `BEGIN IMMEDIATE` with a status re-check inside the
   transaction, so a duplicated payment or a forged callback cannot mint credit
   twice. Telegram callback status is never trusted; the bot re-verifies with
-  `utils.nasionalpay.check_payment()`.
+  `utils.kiyoshipay.check_payment()`.
 - Reservations lock balance before the AI call and settle against the actual
   token usage reported by the provider, with a ~4-chars-per-token estimate as
   fallback.
@@ -1071,7 +1070,7 @@ change. Navigation buttons read cache; only `Rescan` forces a fresh sweep.
 
 ## Payments
 
-Every selling flow issues a dynamic **NasionalPay** QRIS.
+Every selling flow issues a dynamic **Kiyoshi Payment** QRIS.
 
 | Flow | Command | DB | What is sold |
 |:--|:--|:--|:--|
@@ -1079,36 +1078,30 @@ Every selling flow issues a dynamic **NasionalPay** QRIS.
 | Caca credits | `/cacatopup`, `/buycaca` | `data/caca_billing.sqlite3` | Chat credits in preset or custom packages |
 | VPS | `/vps` | `data/vps.sqlite3` | EC2 instances |
 
-Each flow renders the QR locally from the returned `qris_data` with the `qrcode`
-library and falls back to the gateway-hosted PNG, then polls
-`POST /api/payment/status` every 15 seconds. Every invoice also carries a manual
+Each flow renders the QR locally from the returned `qrString` with the `qrcode`
+library and links the hosted checkout page (`Pay on Website`), then polls
+`GET /v1/payments/{id}` every 15 seconds. Every invoice also carries a manual
 refresh button, so a buyer never has to wait out a poll interval. A failed check
 (429/5xx/network) is **never** interpreted as "unpaid" — the last known status is
 retained.
 
-### NasionalPay specifics
+### Kiyoshi Payment specifics
 
-The merchant API lives at `https://merchant.nasionalpay.com/api/payment`.
-Authentication is the **Store Key sent in the JSON body** (`{"key": ...}`), not a
-header. Transport is plain `aiohttp`; the API sits behind a normal reverse proxy,
-so no browser fingerprint is needed.
+The merchant API lives at `https://payment.hirohitokiyoshi.site/api/v1`.
+Authentication uses the `X-API-Key` header (`kp_live_...` / `kp_test_...`). Transport is plain `aiohttp`.
 
 | Call | Endpoint | Notes |
 |:--|:--|:--|
-| Create | `POST /generate` | `channel: "QRIS"`, `amount`, `player_username`. Returns `transaction_id`, `qris_data`, `qris_image`, `fee_mdr`, `nett_amount`, `expired_at` |
-| Status | `POST /status` | `transaction_id` → `pending` / `success` |
-| Balance | `POST /merchantbalance` | Store balance, `store_fee`, verification level |
+| Create | `POST /v1/payments` | `amount`, `expiresInMs`, `Idempotency-Key` header. Returns `payment` (`id`, `trxId`, `baseAmount`, `uniqueOffset`, `uniqueAmount`, `checkoutUrl`, `qrString`, `createdAt`, `expiresAt`) |
+| Status | `GET /v1/payments/{id}` | `pending` / `paid` / `expired` / `cancelled` |
+| Cancel | `POST /v1/payments/{id}/cancel` | Cancels pending invoice and releases unique offset |
 
-Response quirks the client normalizes so callers never see them:
+Response quirks normalized in `utils/kiyoshipay.py`:
 
-- `amount`, `fee_mdr`, and `nett_amount` are **strings**, not numbers.
-- `created_at` / `expired_at` are **UTC without a timezone** — they are stamped
-  as `Asia/Jakarta` on parse, otherwise invoices look seven hours old.
-- The provider status is `pending` / `success`, not `PENDING` / `PAID`; it is
-  mapped before anything compares it.
-- The provider rejects amounts below **Rp 100**, so the VPS checkout clamps the
-  grossed-up total to `max(100, ceil(gross / 100) * 100)`.
-- `channel: "DANA"` currently answers `503` — QRIS is the only live channel.
+- `uniqueAmount` (`baseAmount + uniqueOffset` 1–999) is the exact amount the buyer pays and is stored as the invoice charged amount.
+- `createdAt` / `expiresAt` are epoch milliseconds, converted to seconds (`/ 1000.0`).
+- Provider status `pending` / `paid` / `expired` / `cancelled` maps to `PENDING` / `PAID` / `EXPIRED` / `CANCELLED`.
+- Minimum transaction is **Rp 1** (`KIYOSHIPAY_MIN_AMOUNT = 1`), with no 100-rupiah rounding clamp.
 
 ### VPS purchase flow
 
@@ -1173,13 +1166,10 @@ This applies to **all three** flows, `/buypremium` included: the premium
 invoice is built from `PREMIUM_PRICE` grossed up by `calculate_gross_amount()`,
 so the gateway's 2% never comes out of the seller's margin. Invoices print the
 split explicitly — `Plan price`, `Admin fee`, `Total to pay` — so the surcharge
-is never a surprise. NasionalPay additionally
-exposes a *store markup* (`Fee Merchant %`, currently `0%`) in its dashboard that
-is applied on top of whatever the bot sends; that knob stays in the dashboard so
-changing it never requires a deploy.
+is never a surprise.
 
-NationalPay can deliver webhooks (`X-NasionalPay-Signature`, HMAC-SHA256 hex over
-the raw body keyed by the Store Key) and `utils/nasionalpay.py:verify_webhook()`
+Kiyoshi Payment can deliver webhooks (`X-Kiyoshi-Signature: v1=<hex>`, HMAC-SHA256
+over `"{timestamp}.{rawBody}"`) and `utils/kiyoshipay.py:verify_webhook()`
 implements verification, but the bot has no public HTTP listener, so polling is
 the only live path.
 
@@ -1406,8 +1396,9 @@ mandatory. Everything else degrades gracefully when absent.
 
 | Variable | Default | Meaning |
 |:--|:--|:--|
-| `NASIONALPAY_BASE_URL` | `https://merchant.nasionalpay.com` | Gateway origin |
-| `NASIONALPAY_STORE_KEY` | — | Server-side only. Acts as both API key and webhook HMAC secret. |
+| `KIYOSHI_PAY_BASE_URL` | `https://payment.hirohitokiyoshi.site/api` | Gateway API base URL |
+| `KIYOSHI_PAY` | — | Server-side API key (`kp_live_...` / `kp_test_...`). |
+| `KIYOSHI_PAY_WEBHOOK_SECRET` | — | Optional webhook signing secret. |
 | `PREMIUM_PRICE` | 20000 | `/buypremium` price in rupiah |
 | `PAYMENT_FEE_BPS` | 200 | Gross-up basis points passed to the buyer |
 
@@ -1596,7 +1587,7 @@ and the Shiteru endpoint. When one is rate-limited or its token dies, the other
 provider takes over automatically; when both fail, the error surfaces instead of
 being swallowed.
 
-**External services are external.** NasionalPay QRIS, Shiteru, CodeBuddy, Firecrawl,
+**External services are external.** Kiyoshi Payment QRIS, Shiteru, Firecrawl,
 Jina, Groq, Telegram itself. When one is degraded, the feature that depends on
 it is degraded. None of them are mocked into silence — failures surface.
 
@@ -1615,7 +1606,7 @@ accounts, then reports a human-readable reason.
 ```bash
 # 1. Syntax
 venv/bin/python -m py_compile handlers/vps/owner.py
-venv/bin/python -m py_compile utils/nasionalpay.py handlers/vps/gateway.py
+venv/bin/python -m py_compile utils/kiyoshipay.py handlers/vps/service.py
 
 # 2. Imports (catches circular imports between dl/ and the UI layer)
 venv/bin/python -c "from handlers import quotly, callbacks, commands"
@@ -1661,7 +1652,7 @@ production group.
 - [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) — Bot framework
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — General extractor engine
 - [gallery-dl](https://github.com/mikf/gallery-dl) — Gallery extraction
-- [NasionalPay](https://merchant.nasionalpay.com) — QRIS payment gateway
+- [Kiyoshi Payment](https://payment.hirohitokiyoshi.site) — QRIS payment gateway
 - [Shiteru](https://shiteru.id) — OpenAI-compatible inference for `/ask` and Caca
 - [Groq Cloud](https://console.groq.com) — LLM inference for `/groq`
 - [Jina AI](https://jina.ai) — SERP + reader grounding

@@ -108,7 +108,7 @@ def init_db():
         if con.execute(
             "SELECT 1 FROM pragma_table_info('vps_invoices') WHERE name = 'gateway'"
         ).fetchone() is None:
-            con.execute("ALTER TABLE vps_invoices ADD COLUMN gateway TEXT NOT NULL DEFAULT 'nasionalpay'")
+            con.execute("ALTER TABLE vps_invoices ADD COLUMN gateway TEXT NOT NULL DEFAULT 'kiyoshipay'")
         if con.execute(
             "SELECT 1 FROM pragma_table_info('vps_invoices') WHERE name = 'qr_url'"
         ).fetchone() is None:
@@ -309,7 +309,7 @@ def save_invoice(
     created_at: float,
     deadline: float,
     account: str | None = None,
-    gateway: str = "nasionalpay",
+    gateway: str = "kiyoshipay",
     qr_url: str | None = None,
 ) -> dict:
     con = _db()
@@ -327,7 +327,7 @@ def save_invoice(
                 short_id, int(user_id), int(chat_id), qris_id, trx_id,
                 tier, os_image, region, int(days), int(base_amount), int(gross_amount),
                 float(created_at), float(deadline), account,
-                (gateway or "nasionalpay").strip().lower(), qr_url,
+                (gateway or "kiyoshipay").strip().lower(), qr_url,
             ),
         )
         con.commit()

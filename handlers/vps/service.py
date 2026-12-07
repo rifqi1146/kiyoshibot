@@ -8,7 +8,7 @@ from telegram.ext import ContextTypes
 import qrcode
 from database import vps_db
 from handlers.payment import notify as pay_notify
-from utils import nasionalpay
+from utils import kiyoshipay
 
 from . import aws, notify, render
 from .rich import send_rich
@@ -34,12 +34,11 @@ def calculate_gross_amount(base: int, fee_bps: int = FEE_BPS) -> int:
 
 
 def qr_url_for(inv: dict) -> str:
-    return str(inv.get("qr_url") or inv.get("qris_id") or "")
-
+    return str(inv.get("qr_url") or "")
 
 async def create_payment_qris(amount: int, user_id: int, *, tier: str = "", days: int = 0) -> dict:
     try:
-        data = await nasionalpay.create_qris(amount, username=str(user_id))
+        data = await kiyoshipay.create_qris(amount, username=str(user_id))
     except Exception as e:
         log.error(
             "VPS payment create failed | tier=%s days=%s amount=%s user=%s err=%r",
@@ -56,12 +55,17 @@ async def create_payment_qris(amount: int, user_id: int, *, tier: str = "", days
 
 async def check_payment(inv: dict) -> dict:
     short_id = inv.get("short_id") or ""
-    res = await nasionalpay.check_payment(trx_id=inv.get("trx_id") or inv.get("qris_id"))
+    res = await kiyoshipay.check_payment(trx_id=inv.get("trx_id") or inv.get("qris_id"))
     log.info(
         "VPS payment check | short_id=%s trx=%s status=%s amount=%s",
         short_id, inv.get("trx_id"), res.get("status"), res.get("amount"),
     )
     return res
+
+async def cancel_payment(inv: dict) -> None:
+    identifier = inv.get("qris_id") or inv.get("trx_id")
+    if identifier:
+        await kiyoshipay.cancel_payment(identifier)
 
 
 def _vps_details(inv: dict) -> dict:

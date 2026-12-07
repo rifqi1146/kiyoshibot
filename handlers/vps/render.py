@@ -20,8 +20,7 @@ from .constants import (
     TIERS,
     USER_PREFIX,
     WARRANTY_DAYS,
-    NASIONALPAY_MIN_AMOUNT,
-    ceil_to_step,
+    KIYOSHIPAY_MIN_AMOUNT,
     get_os,
     get_tier,
     normalize_tier,
@@ -201,8 +200,7 @@ def calculate_gross_amount(base: int, fee_bps: int = FEE_BPS) -> int:
 
 def _charged_amounts(tier_id: str, days: int) -> tuple[int, int, int]:
     base = _price_for(tier_id, days)
-    gross = max(calculate_gross_amount(base, FEE_BPS), NASIONALPAY_MIN_AMOUNT)
-    gross = ceil_to_step(gross, 100)
+    gross = max(calculate_gross_amount(base, FEE_BPS), KIYOSHIPAY_MIN_AMOUNT)
     return base, gross, max(0, gross - base)
 
 
@@ -279,12 +277,12 @@ def confirm_keyboard(tier_id: str, days: int, region: str, os_id: str) -> Inline
     ])
 
 
-def invoice_keyboard(short_id: str, qr_url: str) -> InlineKeyboardMarkup:
+def invoice_keyboard(short_id: str, qr_url: str | None) -> InlineKeyboardMarkup:
+    top_row = [InlineKeyboardButton("Check Status", callback_data=user_cb("ref", short_id))]
+    if qr_url:
+        top_row.append(InlineKeyboardButton("Pay on Website", url=qr_url))
     return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Check Status", callback_data=user_cb("ref", short_id)),
-            InlineKeyboardButton("Open QR", url=qr_url),
-        ],
+        top_row,
         [InlineKeyboardButton("Cancel", callback_data=user_cb("cancel", short_id))],
     ])
 

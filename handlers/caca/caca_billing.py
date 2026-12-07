@@ -14,7 +14,7 @@ from telegram.ext import ContextTypes
 
 from database import caca_billing_db as bill
 from handlers.payment import notify as pay_notify
-from utils import nasionalpay
+from utils import kiyoshipay
 from utils.config import OWNER_ID
 from utils.menu_lock import guard_callback_owner, register_message_owner
 
@@ -144,15 +144,14 @@ def _duration_keyboard(amount: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def _invoice_keyboard(short_id: str, qr_url: str) -> InlineKeyboardMarkup:
+def _invoice_keyboard(short_id: str, qr_url: str | None) -> InlineKeyboardMarkup:
+    top_row = [InlineKeyboardButton("Refresh Status", callback_data=f"cacabill:ref:{short_id}")]
+    if qr_url:
+        top_row.append(InlineKeyboardButton("Pay on Website", url=qr_url))
     return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Refresh Status", callback_data=f"cacabill:ref:{short_id}"),
-            InlineKeyboardButton("Open Payment Page", url=qr_url),
-        ],
+        top_row,
         [InlineKeyboardButton("Cancel", callback_data=f"cacabill:can:{short_id}")],
     ])
-
 
 def _packages_text(user_id: int) -> str:
     free = bill.is_freecaca_enabled()
@@ -731,7 +730,7 @@ async def _poll_job(context: ContextTypes.DEFAULT_TYPE):
             context.job.schedule_removal()
             return
         try:
-            res = await nasionalpay.check_payment(trx_id=fresh["trx_id"] or fresh["qris_id"])
+            res = await kiyoshipay.check_payment(trx_id=fresh["trx_id"] or fresh["qris_id"])
         except Exception as e:
             log.warning("Caca payment poll failed, keeping status | short_id=%s err=%r", short_id, e)
             return
@@ -747,7 +746,7 @@ async def _poll_job(context: ContextTypes.DEFAULT_TYPE):
                 message_id=fresh["message_id"],
                 caption=_invoice_caption(fresh, "PENDING", now),
                 parse_mode="HTML",
-                reply_markup=_invoice_keyboard(short_id, fresh.get("qr_url") or fresh["qris_id"]),
+                reply_markup=_invoice_keyboard(short_id, fresh.get("qr_url")),
             )
         except Exception:
             pass
@@ -771,7 +770,7 @@ async def _create_invoice(
     if not msg and status_msg is None:
         return
 
-    if not nasionalpay.configured():
+    if not kiyoshipay.configured():
         target = status_msg or msg
         return await target.edit_text(
             "<b>Payment gateway is not configured.</b>\nPlease contact the bot owner.",
@@ -787,7 +786,7 @@ async def _create_invoice(
         status_msg = await msg.reply_text("Creating your QRIS invoice...", parse_mode="HTML")
 
     try:
-        data = await nasionalpay.create_qris(gross_amount, username=str(user_id))
+        data = await kiyoshipay.create_qris(gross_amount, username=str(user_id))
     except Exception as e:
         log.error("Failed to create Caca QRIS | err=%r", e)
         try:
@@ -799,10 +798,9 @@ async def _create_invoice(
         except Exception:
             return
 
-    real_fee = int(data.get("fee_amount") or gateway_fee)
-    real_rate = int(bill.GATEWAY_FEE_BPS)
     charged = int(data.get("amount") or gross_amount)
-
+    real_fee = max(0, charged - amount)
+    real_rate = int(bill.GATEWAY_FEE_BPS)
     now = time.time()
     short_id = secrets.token_hex(6)
     created_at = data.get("created_at") or now
@@ -838,27 +836,26 @@ async def _create_invoice(
             photo_input = io.BytesIO(_render_qr_png(data["qris_string"]))
         except Exception as e:
             log.warning("Local QR render failed | err=%r", e)
-    if photo_input is None:
-        photo_input = data.get("qr_url") or data["qris_id"]
-
     sent = None
-    try:
-        sent = await context.bot.send_photo(
-            chat_id=chat_id,
-            photo=photo_input,
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
+    if photo_input is not None:
         try:
-            await status_msg.delete()
-        except Exception:
-            pass
-    except Exception as e:
-        log.warning("send_photo failed, fallback to text | err=%r", e)
+            sent = await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_input,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+        except Exception as e:
+            log.warning("send_photo failed, fallback to text | err=%r", e)
+    if sent is None:
         try:
             sent = await status_msg.edit_text(
-                f"<b>QR page:</b> {data['qr_url']}\n\n{caption}",
+                f"<b>Payment Page:</b> {data['qr_url']}\n\n{caption}",
                 parse_mode="HTML",
                 reply_markup=markup,
                 disable_web_page_preview=False,
@@ -1050,6 +1047,10 @@ async def _handle_cacabill_invoice_action(context: ContextTypes.DEFAULT_TYPE, q,
     if action == "can":
         _stop_polling(context, short_id)
         if inv["status"] == "PENDING":
+            try:
+                await kiyoshipay.cancel_payment(inv["qris_id"] or inv["trx_id"])
+            except Exception as e:
+                log.debug("Remote cancel failed | short_id=%s err=%r", short_id, e)
             bill.set_invoice_status(short_id, "CANCELLED")
             await pay_notify.notify_owner_event(
                 context.bot, "caca", "cancelled",
@@ -1081,7 +1082,7 @@ async def _handle_cacabill_invoice_action(context: ContextTypes.DEFAULT_TYPE, q,
 
     async with _lock(short_id):
         try:
-            res = await nasionalpay.check_payment(trx_id=inv["trx_id"] or inv["qris_id"])
+            res = await kiyoshipay.check_payment(trx_id=inv["trx_id"] or inv["qris_id"])
         except Exception as e:
             log.warning("Manual Caca check failed | short_id=%s err=%r", short_id, e)
             return await q.answer(f"Could not check the payment status: {e}", show_alert=True)
@@ -1099,7 +1100,7 @@ async def _handle_cacabill_invoice_action(context: ContextTypes.DEFAULT_TYPE, q,
             await q.edit_message_caption(
                 caption=_invoice_caption(inv, "PENDING", now),
                 parse_mode="HTML",
-                reply_markup=_invoice_keyboard(short_id, inv.get("qr_url") or inv["qris_id"]),
+                reply_markup=_invoice_keyboard(short_id, inv.get("qr_url")),
             )
         except Exception:
             pass

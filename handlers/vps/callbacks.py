@@ -14,10 +14,9 @@ from utils.menu_lock import guard_callback_owner
 
 from . import aws, notify, render, service
 from .constants import (
-    NASIONALPAY_MIN_AMOUNT,
+    KIYOSHIPAY_MIN_AMOUNT,
     DEFAULT_REGION,
     WARRANTY_DAYS,
-    ceil_to_step,
     get_os,
     get_tier,
     normalize_tier,
@@ -78,8 +77,7 @@ async def _start_checkout(
         return await _answer(q, "❌ Invalid region.", show_alert=True)
 
     base = render._price_for(tier_id, days)
-    gross = max(service.calculate_gross_amount(base), NASIONALPAY_MIN_AMOUNT)
-    gross = ceil_to_step(gross, 100)
+    gross = max(service.calculate_gross_amount(base), KIYOSHIPAY_MIN_AMOUNT)
 
     existing = vps_db.active_invoice_for_user(user.id)
     if existing:
@@ -109,11 +107,11 @@ async def _start_checkout(
         region=region,
         days=days,
         base_amount=base,
-        gross_amount=gross,
+        gross_amount=int(data.get("amount") or gross),
         created_at=now,
         deadline=deadline,
         account=aws.account_for_region(region),
-        gateway="nasionalpay",
+        gateway="kiyoshipay",
         qr_url=data.get("qr_url"),
     )
 
@@ -126,22 +124,21 @@ async def _start_checkout(
             photo_input = io.BytesIO(service.render_qr_png(data["qris_string"]))
         except Exception:
             pass
-    if photo_input is None:
-        photo_input = data.get("qr_url") or service.qr_url_for(inv)
-
     sent = None
-    sent_is_photo = True
-    try:
-        sent = await context.bot.send_photo(
-            chat_id=chat.id,
-            photo=photo_input,
-            caption=plain,
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-    except Exception as e:
-        log.warning("VPS send_photo failed | err=%r", e)
-        sent_is_photo = False
+    sent_is_photo = False
+    if photo_input is not None:
+        try:
+            sent = await context.bot.send_photo(
+                chat_id=chat.id,
+                photo=photo_input,
+                caption=plain,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+            sent_is_photo = True
+        except Exception as e:
+            log.warning("VPS send_photo failed | err=%r", e)
+    if sent is None:
         try:
             sent = await context.bot.send_message(
                 chat_id=chat.id,
@@ -334,6 +331,10 @@ async def _handle_vps_invoice_action(context: ContextTypes.DEFAULT_TYPE, q, user
         if int(user.id) != int(inv["user_id"]):
             return await _answer(q, "This is not your invoice.", show_alert=True)
         was_pending = inv["status"] == "PENDING"
+        try:
+            await service.cancel_payment(inv)
+        except Exception as e:
+            log.debug("VPS remote cancel failed | short_id=%s err=%r", inv["short_id"], e)
         vps_db.set_invoice_status(inv["short_id"], "CANCELLED")
         service.stop_polling_job(context, inv["short_id"])
         if was_pending:

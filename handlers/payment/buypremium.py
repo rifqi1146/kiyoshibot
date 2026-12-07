@@ -13,7 +13,7 @@ from telegram.ext import ContextTypes
 
 from database import payment_db, premium
 from handlers.payment import notify as pay_notify
-from utils import nasionalpay
+from utils import kiyoshipay
 from utils.config import OWNER_ID, PREMIUM_PRICE, PAYMENT_FEE_BPS
 
 log = logging.getLogger(__name__)
@@ -101,12 +101,12 @@ def _build_caption(
     ])
 
 
-def _build_keyboard(short_id: str, qr_url: str) -> InlineKeyboardMarkup:
+def _build_keyboard(short_id: str, qr_url: str | None) -> InlineKeyboardMarkup:
+    top_row = [InlineKeyboardButton("Refresh Status", callback_data=f"buyprem:ref:{short_id}")]
+    if qr_url:
+        top_row.append(InlineKeyboardButton("Pay on Website", url=qr_url))
     return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Refresh Status", callback_data=f"buyprem:ref:{short_id}"),
-            InlineKeyboardButton("Open Payment Page", url=qr_url),
-        ],
+        top_row,
         [
             InlineKeyboardButton("Cancel", callback_data=f"buyprem:can:{short_id}"),
         ],
@@ -257,7 +257,7 @@ async def _poll_payment_job(context: ContextTypes.DEFAULT_TYPE):
             return
 
         try:
-            res = await nasionalpay.check_payment(trx_id=fresh["trx_id"] or fresh["qris_id"])
+            res = await kiyoshipay.check_payment(trx_id=fresh["trx_id"] or fresh["qris_id"])
         except Exception as e:
             log.warning("Payment poll failed, keeping last status | short_id=%s err=%r", short_id, e)
             return
@@ -328,7 +328,7 @@ async def buypremium_pm_direct(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def _resend_invoice(context: ContextTypes.DEFAULT_TYPE, chat_id: int, inv: dict) -> int | None:
     short_id = inv["short_id"]
-    qr_url = inv.get("qr_url") or inv["qris_id"]
+    qr_url = inv.get("qr_url")
     caption = _build_caption(
         status="PENDING",
         amount=inv["amount"],
@@ -341,24 +341,27 @@ async def _resend_invoice(context: ContextTypes.DEFAULT_TYPE, chat_id: int, inv:
         last_checked=time.time(),
     )
     markup = _build_keyboard(short_id, qr_url)
-    raw_qr = qr_url
 
     try:
-        sent = await context.bot.send_photo(
-            chat_id=chat_id,
-            photo=raw_qr,
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-        return sent.message_id
+        detail = await kiyoshipay.fetch_payment(inv["qris_id"] or inv["trx_id"])
+        qris_str = str((detail.get("payment") or {}).get("qrString") or "").strip()
+        if qris_str:
+            sent = await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=io.BytesIO(_render_qr_png(qris_str)),
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+            return sent.message_id
     except Exception as e:
         log.debug("Resend photo failed, falling back to text | err=%r", e)
 
     try:
+        page_line = f"<b>Payment Page:</b> {qr_url}\n\n" if qr_url else ""
         sent = await context.bot.send_message(
             chat_id=chat_id,
-            text=f"<b>QR page:</b> {qr_url}\n\n{caption}",
+            text=f"{page_line}{caption}",
             parse_mode="HTML",
             reply_markup=markup,
             disable_web_page_preview=False,
@@ -384,34 +387,32 @@ async def _send_buypremium_invoice(
             photo_input = io.BytesIO(_render_qr_png(data["qris_string"]))
         except Exception as e:
             log.warning("Local QR render failed | err=%r", e)
-    if photo_input is None:
-        photo_input = data.get("qr_url") or data["qris_id"]
-
-    try:
-        sent = await context.bot.send_photo(
-            chat_id=chat_id,
-            photo=photo_input,
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
+    if photo_input is not None:
         try:
-            await status_msg.delete()
-        except Exception:
-            pass
-        return sent
-    except Exception as e:
-        log.warning("send_photo failed, falling back to text | err=%r", e)
-        try:
-            return await status_msg.edit_text(
-                f"<b>QR page:</b> {data['qr_url']}\n\n{caption}",
+            sent = await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_input,
+                caption=caption,
                 parse_mode="HTML",
                 reply_markup=markup,
-                disable_web_page_preview=False,
             )
-        except Exception as e2:
-            log.error("Failed to send payment message | err=%r", e2)
-            return None
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+            return sent
+        except Exception as e:
+            log.warning("send_photo failed, falling back to text | err=%r", e)
+    try:
+        return await status_msg.edit_text(
+            f"<b>Payment Page:</b> {data['qr_url']}\n\n{caption}",
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=False,
+        )
+    except Exception as e2:
+        log.error("Failed to send payment message | err=%r", e2)
+        return None
 
 async def _start_buypremium_pm(
     update: Update,
@@ -433,7 +434,7 @@ async def _start_buypremium_pm(
             parse_mode="HTML",
         )
 
-    if not nasionalpay.configured():
+    if not kiyoshipay.configured():
         return await msg.reply_text(
             "<b>Payment gateway is not configured.</b>\n"
             "Please contact the bot owner to enable payments.",
@@ -451,16 +452,16 @@ async def _start_buypremium_pm(
 
     status_msg = await msg.reply_text("Creating your QRIS invoice...", parse_mode="HTML")
 
-    base_price, expected_fee = calculate_gross_amount(PREMIUM_PRICE)
-    gross, fee = base_price, expected_fee
-    if gross < 100:
-        gross, fee = 100, max(0, 100 - PREMIUM_PRICE)
+    gross, fee = calculate_gross_amount(PREMIUM_PRICE)
+    if gross < kiyoshipay.MIN_AMOUNT:
+        gross = kiyoshipay.MIN_AMOUNT
+        fee = max(0, gross - PREMIUM_PRICE)
     log.info(
         "Premium checkout | base=%s gross=%s fee=%s user=%s", PREMIUM_PRICE, gross, fee, user_id
     )
 
     try:
-        data = await nasionalpay.create_qris(gross, username=str(user_id))
+        data = await kiyoshipay.create_qris(gross, username=str(user_id))
     except Exception as e:
         log.error("Failed to create QRIS invoice | err=%r", e)
         return await status_msg.edit_text(
@@ -480,8 +481,8 @@ async def _start_buypremium_pm(
         user_id=user_id,
         chat_id=chat_id,
         amount=data.get("amount") or gross,
-        fee_amount=data.get("fee_amount") or fee,
-        net_amount=data.get("net_amount") or max(0, gross - fee),
+        fee_amount=(data.get("amount") or gross) - PREMIUM_PRICE,
+        net_amount=PREMIUM_PRICE,
         created_at=created_at,
         provider_expires_at=data.get("expires_at"),
         deadline=deadline,
@@ -493,8 +494,8 @@ async def _start_buypremium_pm(
         amount=data.get("amount") or gross,
         qris_id=data["qris_id"],
         trx_id=data.get("trx_id") or "-",
-        fee_amount=data.get("fee_amount") or fee,
-        net_amount=data.get("net_amount") or max(0, gross - fee),
+        fee_amount=(data.get("amount") or gross) - PREMIUM_PRICE,
+        net_amount=PREMIUM_PRICE,
         created_at=created_at,
         deadline=deadline,
         last_checked=now,
@@ -559,6 +560,10 @@ async def buyprem_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if action == "can":
         _stop_polling_job(context, short_id)
+        try:
+            await kiyoshipay.cancel_payment(inv["qris_id"] or inv["trx_id"])
+        except Exception as e:
+            log.debug("Remote cancel failed | short_id=%s err=%r", short_id, e)
         payment_db.set_status(short_id, "CANCELLED")
         await pay_notify.notify_owner_event(
             context.bot, "premium", "cancelled",
@@ -596,7 +601,7 @@ async def buyprem_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async with _get_lock(short_id):
         try:
-            res = await nasionalpay.check_payment(trx_id=inv["trx_id"] or inv["qris_id"])
+            res = await kiyoshipay.check_payment(trx_id=inv["trx_id"] or inv["qris_id"])
         except Exception as e:
             log.warning("Manual payment check failed | short_id=%s err=%r", short_id, e)
             return await q.answer(f"Could not check the payment status: {e}", show_alert=True)
@@ -625,7 +630,7 @@ async def buyprem_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     last_checked=now,
                 ),
                 parse_mode="HTML",
-                reply_markup=_build_keyboard(short_id, inv.get("qr_url") or inv["qris_id"]),
+                reply_markup=_build_keyboard(short_id, inv.get("qr_url")),
             )
         except Exception:
             pass

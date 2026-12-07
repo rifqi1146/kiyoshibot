@@ -49,8 +49,9 @@ COOLDOWN = int(os.getenv("GROQ_COOLDOWN", "2"))
 
 DONATE_URL = os.getenv("DONATE_URL")
 
-NASIONALPAY_BASE_URL = os.getenv("NASIONALPAY_BASE_URL", "https://merchant.nasionalpay.com").strip().rstrip("/")
-NASIONALPAY_STORE_KEY = os.getenv("NASIONALPAY_STORE_KEY", "").strip()
+KIYOSHI_PAY_BASE_URL = os.getenv("KIYOSHI_PAY_BASE_URL", "https://payment.hirohitokiyoshi.site/api").strip().rstrip("/")
+KIYOSHI_PAY_KEY = os.getenv("KIYOSHI_PAY", "").strip()
+KIYOSHI_PAY_WEBHOOK_SECRET = os.getenv("KIYOSHI_PAY_WEBHOOK_SECRET", "").strip()
 
 PREMIUM_PRICE = int(os.getenv("PREMIUM_PRICE", os.getenv("AXIOM_PREMIUM_AMOUNT", "20000")))
 PAYMENT_FEE_BPS = int(os.getenv("PAYMENT_FEE_BPS", os.getenv("AXIOM_FEE_BPS", "200")))
