@@ -464,13 +464,13 @@ connection timeout. Connections without `busy_timeout` raise
 
 | Module | Responsibility |
 |:--|:--|
-| `constants.py` | `TIERS` (`1g`/`2g`/`4g`/`8g` with instance types, fallbacks, vCPU, RAM, disk, bandwidth), 11 `OS_IMAGES`, `DURATIONS` (30d/14d/7d), `FEE_BPS` (200) and `KIYOSHIPAY_MIN_AMOUNT` (1), `WARRANTY_DAYS = 7`, `normalize_tier()`, `get_tier()`, `get_os()`. |
+| `constants.py` | `TIERS` (`1g`/`2g`/`4g`/`8g` with instance types, fallbacks, vCPU, RAM, disk, bandwidth), 11 `OS_IMAGES`, `DURATIONS` (30d/14d/7d), `KIYOSHIPAY_MIN_AMOUNT` (1), `WARRANTY_DAYS = 7`, `normalize_tier()`, `get_tier()`, `get_os()`. |
 | `aws.py` | `aws` CLI wrapper (no boto3), multi-account env injection (pops `AWS_PROFILE`/`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` then injects the account's credentials), live `list_regions()`, per-region AMI resolution and caching, network/SG resolution with auto-create, launch with subnet retry, `wait_for_ssh`, full `_describe_instance_sync` spec dump, volume enumeration, security-group create/authorize/revoke/delete, and `scan_account_instances()` over account × region with concurrency 10. |
 | `accounts.py` | DB-backed account pool. `resolve_chain(region)` returns an ordered list (explicit per-region prefs → accounts declaring the region sorted by priority → the virtual `default` account), so `launch_vps()` can fall through on capacity/quota errors. `discover_account_regions()` probes each candidate region. |
 | `account_cmd.py` | `/addawsaccount` (panel, staged flow, or one-line) and `/delawsaccount`. Credentials always verified with `sts get-caller-identity` before being written; the message containing the secret is deleted from the chat. |
-| `service.py` | Invoice polling (15 s), atomic claim, provisioning, QRIS creation/check/cancel through `utils/kiyoshipay.py`, fee gross-up, and the cached account scan (`SCAN_CACHE_TTL = 300`, `asyncio.Lock`, `invalidate_account_scan()`). |
+| `service.py` | Invoice polling (15 s), atomic claim, provisioning, QRIS creation/check/cancel through `utils/kiyoshipay.py`, and the cached account scan (`SCAN_CACHE_TTL = 300`, `asyncio.Lock`, `invalidate_account_scan()`). |
 | `firewall.py` | Per-server security group UI under the `fwr:` prefix, reply-scoped custom port input, protected port 22, automatic SG creation/attachment for pre-existing instances. |
-| `render.py` | Every Rich screen and keyboard (including `confirm_content()` / `confirm_keyboard()` for the pre-purchase check), `merge_with_live()`, `_price_for()`, `_charged_amounts()`, and the `GRANT_STATE` store. |
+| `render.py` | Every Rich screen and keyboard (including `confirm_content()` / `confirm_keyboard()` for the pre-purchase check), `merge_with_live()`, `_price_for()`, and the `GRANT_STATE` store. |
 | `rich.py` | `send_rich(bot, chat_id, reply_to, rich_html, plain_html, markup)` and `edit_rich(...)` with plain-HTML fallback. |
 | `commands.py` | `/vps`, `/myvps`, `/vpsprice` with group→PM redirect via deep link. |
 | `callbacks.py` | All `vps:` callbacks (tier, duration, region, OS, checkout, detail, restart, warranty, status refresh), `_toast_for()`, and `_LOADING_ACTIONS`. |
@@ -1000,8 +1000,8 @@ Retrieval is reindexed on `/reload`, and every decision is logged:
 | `4g` | `m7i-flex.large` (`c7i-flex.large`, `t3.small`, `t3.micro`) | 2 | 4 GB | 100 GB | 3 TB |
 | `8g` | `m7i-flex.large` (`c7i-flex.large`, `t3.small`, `t3.micro`) | 2 | 8 GB | 160 GB | 5 TB |
 
-Durations: 30, 14, and 7 days. `FEE_BPS = 200` (2% QRIS fee, grossed up to the
-buyer so the owner nets the listed price). Seven-day warranty with a one-time
+Durations: 30, 14, and 7 days. Prices are quoted as the plan price; the gateway
+adds its own 2% admin fee on top at checkout. Seven-day warranty with a one-time
 claimable replacement.
 
 11 images: Ubuntu 24.04/22.04/20.04, Debian 13/12/11, Rocky 9, RHEL 9/8,
@@ -1092,13 +1092,13 @@ Authentication uses the `X-API-Key` header (`kp_live_...` / `kp_test_...`). Tran
 
 | Call | Endpoint | Notes |
 |:--|:--|:--|
-| Create | `POST /v1/payments` | `amount`, `expiresInMs`, `Idempotency-Key` header. Returns `payment` (`id`, `trxId`, `baseAmount`, `uniqueOffset`, `uniqueAmount`, `checkoutUrl`, `qrString`, `createdAt`, `expiresAt`) |
+| Create | `POST /v1/payments` | `amount`, `expiresInMs`, `Idempotency-Key` header. Returns `payment` (`id`, `trxId`, `baseAmount`, `feeAmount`, `uniqueAmount`, `checkoutUrl`, `qrString`, `createdAt`, `expiresAt`) |
 | Status | `GET /v1/payments/{id}` | `pending` / `paid` / `expired` / `cancelled` |
-| Cancel | `POST /v1/payments/{id}/cancel` | Cancels pending invoice and releases unique offset |
+| Cancel | `POST /v1/payments/{id}/cancel` | Cancels the pending invoice |
 
 Response quirks normalized in `utils/kiyoshipay.py`:
 
-- `uniqueAmount` (`baseAmount + uniqueOffset` 1–999) is the exact amount the buyer pays and is stored as the invoice charged amount.
+- `baseAmount` is the price we requested; `feeAmount` is the gateway's 2% admin fee and `uniqueAmount` (`baseAmount + feeAmount`) is the exact amount the buyer pays, stored as the invoice charged amount.
 - `createdAt` / `expiresAt` are epoch milliseconds, converted to seconds (`/ 1000.0`).
 - Provider status `pending` / `paid` / `expired` / `cancelled` maps to `PENDING` / `PAID` / `EXPIRED` / `CANCELLED`.
 - Minimum transaction is **Rp 1** (`KIYOSHIPAY_MIN_AMOUNT = 1`), with no 100-rupiah rounding clamp.
@@ -1111,11 +1111,10 @@ Response quirks normalized in `utils/kiyoshipay.py`:
 
 Choosing an operating system does **not** create an invoice. It opens a
 confirmation screen that restates the full specification (plan, vCPU, RAM,
-storage, transfer, instance type, duration, region, OS, root access, warranty),
-the exact price split (`Plan price` / `Admin fee` / `Total to pay`), and the
-other duration prices, with **Buy Now** / **Back** / Close. Only `Buy Now`
-calls the payment API. The amounts on that screen come from the same gross-up
-helper the checkout uses, so the quoted price is always the charged price.
+storage, transfer, instance type, duration, region, OS, root access, warranty)
+and the plan price, plus the other duration prices, with **Buy Now** / **Back** /
+Close. Only `Buy Now` calls the payment API, and the gateway adds its admin fee
+at that point.
 
 Once the QRIS message is delivered, the confirmation screen is deleted, so the
 chat keeps a single live artifact — the invoice. Deletion happens *after* the
@@ -1153,20 +1152,18 @@ product title. `failed` is emitted when provisioning breaks after a successful
 payment, so a paid order never disappears silently. Delivery failures are logged
 and swallowed — a Telegram outage never rolls back a paid transaction.
 
-### Admin fees are always paid by the buyer
+### Admin fees come from the gateway
 
-The gateway deducts 2% from the settled amount, so charging the bare price would
-leave the bot short. Every flow grosses the price up before creating the QR:
+Kiyoshi Payment charges the 2% admin fee itself: `POST /v1/payments` takes the
+plan price as `amount` and returns `baseAmount`, `feeAmount`, and `uniqueAmount`
+(`baseAmount + feeAmount`). The bot never grosses prices up anymore — it sends
+the bare plan price and persists the returned `uniqueAmount` as the invoice
+amount and `feeAmount` as the fee.
 
-```
-gross = ceil(base * 10000 / (10000 - fee_bps))   # fee_bps = 200
-```
-
-This applies to **all three** flows, `/buypremium` included: the premium
-invoice is built from `PREMIUM_PRICE` grossed up by `calculate_gross_amount()`,
-so the gateway's 2% never comes out of the seller's margin. Invoices print the
-split explicitly — `Plan price`, `Admin fee`, `Total to pay` — so the surcharge
-is never a surprise.
+This applies to **all three** flows: `/buypremium` sends `PREMIUM_PRICE`,
+`/cacatopup` sends the package price, and `/vps` sends `_price_for(tier, days)`.
+Invoices print the split explicitly — `Plan price`, `Admin fee`, `Total to pay`
+— using the values the gateway returned, so the surcharge is never a surprise.
 
 Kiyoshi Payment can deliver webhooks (`X-Kiyoshi-Signature: v1=<hex>`, HMAC-SHA256
 over `"{timestamp}.{rawBody}"`) and `utils/kiyoshipay.py:verify_webhook()`
@@ -1390,7 +1387,7 @@ mandatory. Everything else degrades gracefully when absent.
 | `CACA_MIN_CREDITS_TO_CHAT` | 50 |
 | `CACA_RESERVE_AMOUNT` | 2000 |
 | `CACA_MAX_TURNS` | 8 |
-| `PAYMENT_FEE_BPS` | 200 |
+
 
 ### Payments
 
@@ -1399,8 +1396,7 @@ mandatory. Everything else degrades gracefully when absent.
 | `KIYOSHI_PAY_BASE_URL` | `https://payment.hirohitokiyoshi.site/api` | Gateway API base URL |
 | `KIYOSHI_PAY` | — | Server-side API key (`kp_live_...` / `kp_test_...`). |
 | `KIYOSHI_PAY_WEBHOOK_SECRET` | — | Optional webhook signing secret. |
-| `PREMIUM_PRICE` | 20000 | `/buypremium` price in rupiah |
-| `PAYMENT_FEE_BPS` | 200 | Gross-up basis points passed to the buyer |
+| `PREMIUM_PRICE` | 20000 | `/buypremium` plan price in rupiah (gateway adds its fee) |
 
 ### Telegram infra and community
 

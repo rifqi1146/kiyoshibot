@@ -76,9 +76,7 @@ async def _start_checkout(
     if not region:
         return await _answer(q, "❌ Invalid region.", show_alert=True)
 
-    base = render._price_for(tier_id, days)
-    gross = max(service.calculate_gross_amount(base), KIYOSHIPAY_MIN_AMOUNT)
-
+    base = max(KIYOSHIPAY_MIN_AMOUNT, render._price_for(tier_id, days))
     existing = vps_db.active_invoice_for_user(user.id)
     if existing:
         vps_db.set_invoice_status(existing["short_id"], "CANCELLED")
@@ -88,7 +86,7 @@ async def _start_checkout(
         )
 
     try:
-        data = await service.create_payment_qris(gross, user.id, tier=tier_id, days=days)
+        data = await service.create_payment_qris(base, user.id, tier=tier_id, days=days)
     except Exception as e:
         return await _answer(q, f"❌ Failed to create QRIS: {e}", show_alert=True)
 
@@ -107,7 +105,7 @@ async def _start_checkout(
         region=region,
         days=days,
         base_amount=base,
-        gross_amount=int(data.get("amount") or gross),
+        gross_amount=int(data.get("amount") or base),
         created_at=now,
         deadline=deadline,
         account=aws.account_for_region(region),

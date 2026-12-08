@@ -1,7 +1,6 @@
 import asyncio
 import io
 import logging
-import math
 import time
 from telegram.ext import ContextTypes
 
@@ -14,7 +13,6 @@ from . import aws, notify, render
 from .rich import send_rich
 from .constants import (
     DEFAULT_REGION,
-    FEE_BPS,
     POLL_INTERVAL_SEC,
     WARRANTY_DAYS,
     get_os,
@@ -24,13 +22,6 @@ from .constants import (
 from .state import clear_provisioning, drop_lock, get_lock, is_provisioning, mark_provisioning
 
 log = logging.getLogger(__name__)
-
-
-def calculate_gross_amount(base: int, fee_bps: int = FEE_BPS) -> int:
-    denom = 10000 - fee_bps
-    if denom <= 0:
-        return base
-    return int(math.ceil(base * 10000 / denom))
 
 
 def qr_url_for(inv: dict) -> str:
@@ -46,9 +37,9 @@ async def create_payment_qris(amount: int, user_id: int, *, tier: str = "", days
         )
         raise
     log.info(
-        "VPS payment created | trx=%s amount=%s fee=%s net=%s tier=%s days=%s user=%s",
-        data.get("trx_id"), data.get("amount"), data.get("fee_amount"),
-        data.get("net_amount"), tier, days, user_id,
+        "VPS payment created | trx=%s amount=%s base=%s fee=%s tier=%s days=%s user=%s",
+        data.get("trx_id"), data.get("amount"), data.get("base_amount"),
+        data.get("fee_amount"), tier, days, user_id,
     )
     return data
 

@@ -1,4 +1,3 @@
-import math
 import os
 import sys
 import tempfile
@@ -48,11 +47,10 @@ def fresh_db():
 def make_paid_invoice(user_id: int, amount: int, base: int, bonus: int, total: int, days: int) -> str:
     short_id = f"t{int(time.time() * 1000) % 10**9}{user_id % 1000}"
     now = time.time()
-    gross, fee = bill.calculate_gross_amount(amount, bill.GATEWAY_FEE_BPS)
     bill.save_invoice(
         short_id=short_id, qris_id=f"q_{short_id}", trx_id=f"trx_{short_id}",
         user_id=user_id, chat_id=user_id,
-        amount=gross, base_amount=amount, gateway_fee=fee, fee_bps=bill.GATEWAY_FEE_BPS,
+        amount=amount, base_amount=amount, gateway_fee=0, fee_bps=0,
         credit_base=base, credit_bonus=bonus, credit_total=total,
         duration_days=days, is_custom=False,
         created_at=now, deadline=now + 300,
@@ -114,33 +112,6 @@ check("custom never gets preset bonus",
       bill.calculate_custom_package(5000, 14)["bonus"] == 0)
 check("preset DOES get bonus (Rp5000)", bill.calculate_preset_package(5000)["bonus"] == 10000)
 
-
-section("Gateway fee gross-up (2%)")
-for base_rp in (3000, 5000, 10000, 20000, 30000, 7000, 15000, 200000):
-    gross, fee = bill.calculate_gross_amount(base_rp, 200)
-    net_floor = gross - math.floor(gross * 0.02)
-    net_ceil = gross - math.ceil(gross * 0.02)
-    check(f"gross-up Rp{base_rp}: net >= target (floor & ceil)",
-          net_floor >= base_rp and net_ceil >= base_rp,
-          f"gross={gross} net_f={net_floor} net_c={net_ceil}")
-    check(f"gross-up Rp{base_rp}: fee equals gross - target",
-          fee == gross - base_rp, f"fee={fee}")
-
-g, f = bill.calculate_gross_amount(20000, 200)
-check("gross-up Rp20000 -> Rp20409 / fee Rp409", g == 20409 and f == 409, f"{g}/{f}")
-check("gross-up never lowers the amount", g > 20000)
-check("gross-up fee rate configurable", bill.calculate_gross_amount(10000, 100)[0] == 10102,
-      str(bill.calculate_gross_amount(10000, 100)))
-check("gross-up zero fee = passthrough", bill.calculate_gross_amount(5000, 0) == (5000, 0))
-check("gross-up target 0 -> (0,0)", bill.calculate_gross_amount(0) == (0, 0))
-
-ok_all = True
-for base_rp in range(3000, 30001, 137):
-    gross, _ = bill.calculate_gross_amount(base_rp, 200)
-    if gross - math.ceil(gross * 0.02) < base_rp:
-        ok_all = False
-        break
-check("owner never loses money across range Rp3000..Rp30000", ok_all)
 
 
 section("Amount text parsing (UI validator)")

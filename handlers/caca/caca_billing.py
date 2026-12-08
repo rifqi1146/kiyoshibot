@@ -178,22 +178,17 @@ def _packages_text(user_id: int) -> str:
 
 
 def _summary_text(amount: int, base: int, bonus: int, total: int, days: int, is_custom: bool) -> str:
-    gross, fee = bill.calculate_gross_amount(amount)
-    fee_pct = bill.GATEWAY_FEE_BPS / 100
     lines = [
         "<b>CONFIRM CACA TOP-UP</b>",
         "",
         f"<b>Package price:</b> <code>Rp {amount:,}</code>".replace(",", "."),
-        f"<b>QRIS admin fee ({fee_pct:g}%):</b> <code>Rp {fee:,}</code>".replace(",", "."),
-        f"<b>Total you pay:</b> <code>Rp {gross:,}</code>".replace(",", "."),
         "",
         f"<b>Base credit:</b> <code>{_fmt_credits(base)}</code>",
         f"<b>Bonus:</b> <code>{_fmt_credits(bonus)}</code>" if bonus else "<b>Bonus:</b> <code>0</code> (custom has no bonus)",
         f"<b>Total credit:</b> <code>{_fmt_credits(total)}</code>",
         f"<b>Validity:</b> <code>{days} days</code>",
         "",
-        "<i>The QRIS admin fee is charged on top of the package price so your "
-        "full package value is delivered.</i>",
+        "<i>Gateway admin fee is added automatically when the QRIS invoice is created.</i>",
         "<i>Expiry is counted from the moment your payment is verified, not from now.</i>",
     ]
     if is_custom:
@@ -780,13 +775,11 @@ async def _create_invoice(
             parse_mode="HTML",
         )
 
-    gross_amount, gateway_fee = bill.calculate_gross_amount(amount, bill.GATEWAY_FEE_BPS)
-
     if status_msg is None:
         status_msg = await msg.reply_text("Creating your QRIS invoice...", parse_mode="HTML")
 
     try:
-        data = await kiyoshipay.create_qris(gross_amount, username=str(user_id))
+        data = await kiyoshipay.create_qris(amount, username=str(user_id))
     except Exception as e:
         log.error("Failed to create Caca QRIS | err=%r", e)
         try:
@@ -798,9 +791,12 @@ async def _create_invoice(
         except Exception:
             return
 
-    charged = int(data.get("amount") or gross_amount)
-    real_fee = max(0, charged - amount)
-    real_rate = int(bill.GATEWAY_FEE_BPS)
+    charged = int(data.get("amount") or amount)
+    real_fee = int(
+        data.get("fee_amount")
+        if data.get("fee_amount") is not None
+        else max(0, charged - amount)
+    )
     now = time.time()
     short_id = secrets.token_hex(6)
     created_at = data.get("created_at") or now
@@ -815,7 +811,7 @@ async def _create_invoice(
         amount=charged,
         base_amount=amount,
         gateway_fee=real_fee,
-        fee_bps=real_rate,
+        fee_bps=0,
         credit_base=credit_base,
         credit_bonus=credit_bonus,
         credit_total=credit_total,
@@ -872,7 +868,7 @@ async def _create_invoice(
             user_id=user_id, trx_id=(inv or {}).get("trx_id") or data.get("trx_id"),
             amount=(inv or {}).get("amount") or data.get("amount"),
             base_amount=(inv or {}).get("base_amount") or amount,
-            fee_amount=(inv or {}).get("gateway_fee") or gateway_fee,
+            fee_amount=inv["gateway_fee"] if inv else real_fee,
             details={
                 "Package": "Custom amount" if is_custom else "Preset package",
                 "Credits": _fmt_credits(credit_total),

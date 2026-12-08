@@ -178,6 +178,9 @@ def _payment_fields(payment: dict) -> dict:
 
     unique_amount = _to_int(payment.get("uniqueAmount"))
     base_amount = _to_int(payment.get("baseAmount"))
+    charged = unique_amount or base_amount
+    raw_fee = payment.get("feeAmount")
+    fee_amount = _to_int(raw_fee) if raw_fee is not None else max(0, charged - base_amount)
     checkout_url = str(payment.get("checkoutUrl") or "").strip() or None
     created_at = _to_epoch_ms(payment.get("createdAt")) or time.time()
 
@@ -186,8 +189,9 @@ def _payment_fields(payment: dict) -> dict:
         "qris_id": payment_id,
         "payment_id": payment_id,
         "base_amount": base_amount,
+        "fee_amount": fee_amount,
         "unique_offset": _to_int(payment.get("uniqueOffset")),
-        "amount": unique_amount or base_amount,
+        "amount": charged,
         "status": normalize_status(payment.get("status")),
         "created_at": created_at,
         "expires_at": _to_epoch_ms(payment.get("expiresAt")),
@@ -229,8 +233,8 @@ async def create_qris(
     data["idempotency_key"] = body.get("idempotencyKey")
     data["customer"] = str(username)[:64] or "customer"
     log.info(
-        "Kiyoshi Pay invoice created | payment=%s trx=%s amount=%s base=%s user=%s",
-        data["payment_id"], data["trx_id"], data["amount"], data["base_amount"], data["customer"],
+        "Kiyoshi Pay invoice created | payment=%s trx=%s amount=%s base=%s fee=%s user=%s",
+        data["payment_id"], data["trx_id"], data["amount"], data["base_amount"], data["fee_amount"], data["customer"],
     )
     return data
 
@@ -263,6 +267,8 @@ async def check_payment(
         "raw_status": str(payment.get("status") or "").lower(),
         "trx_id": data["trx_id"],
         "qris_id": data["qris_id"],
+        "base_amount": data["base_amount"],
+        "fee_amount": data["fee_amount"],
         "amount": data["amount"],
         "created_at": data["created_at"],
         "channel": "QRIS",

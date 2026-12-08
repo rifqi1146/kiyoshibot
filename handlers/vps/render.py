@@ -1,5 +1,4 @@
 import html
-import math
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -12,7 +11,6 @@ from . import accounts as accounts_store
 
 from .constants import (
     DEFAULT_REGION,
-    FEE_BPS,
     DURATIONS,
     OS_IMAGES,
     OWNER_PREFIX,
@@ -20,7 +18,6 @@ from .constants import (
     TIERS,
     USER_PREFIX,
     WARRANTY_DAYS,
-    KIYOSHIPAY_MIN_AMOUNT,
     get_os,
     get_tier,
     normalize_tier,
@@ -191,18 +188,6 @@ def os_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
-def calculate_gross_amount(base: int, fee_bps: int = FEE_BPS) -> int:
-    denom = 10000 - fee_bps
-    if denom <= 0:
-        return base
-    return int(math.ceil(base * 10000 / denom))
-
-
-def _charged_amounts(tier_id: str, days: int) -> tuple[int, int, int]:
-    base = _price_for(tier_id, days)
-    gross = max(calculate_gross_amount(base, FEE_BPS), KIYOSHIPAY_MIN_AMOUNT)
-    return base, gross, max(0, gross - base)
-
 
 def confirm_content(tier_id: str, days: int, region: str, os_id: str) -> tuple[str, str]:
     t = get_tier(tier_id) or {"label": normalize_tier(tier_id), "vcpu": "-", "ram_gb": "-",
@@ -210,7 +195,7 @@ def confirm_content(tier_id: str, days: int, region: str, os_id: str) -> tuple[s
     o = get_os(os_id) or {"label": os_id}
     pricing = _pricing().get(normalize_tier(tier_id), {})
     p30, p14, p7 = pricing.get("price_30d", 0), pricing.get("price_14d", 0), pricing.get("price_7d", 0)
-    base, gross, fee = _charged_amounts(tier_id, days)
+    base = _price_for(tier_id, days)
     rich = (
         "<h1>🧾 Confirm Your Order</h1>"
         "<p><b>Are you sure you want to buy this VPS?</b></p>"
@@ -231,8 +216,6 @@ def confirm_content(tier_id: str, days: int, region: str, os_id: str) -> tuple[s
         "<hr/>"
         "<table>"
         f"<tr><th>Plan price</th><td>{fmt_rp(base)}</td></tr>"
-        f"<tr><th>Admin fee</th><td>{fmt_rp(fee)}</td></tr>"
-        f"<tr><th><b>Total to pay</b></th><td><b>{fmt_rp(gross)}</b></td></tr>"
         "</table>"
         "<hr/>"
         "<p><b>Other durations</b></p>"
@@ -241,7 +224,8 @@ def confirm_content(tier_id: str, days: int, region: str, os_id: str) -> tuple[s
         f"<li>14 days: {fmt_rp(p14)}</li>"
         f"<li>30 days: {fmt_rp(p30)}</li>"
         "</ul>"
-        "<p>Pressing <b>Buy Now</b> creates a QRIS invoice valid for 5 minutes. "
+        "<p>Pressing <b>Buy Now</b> creates a QRIS invoice valid for 5 minutes "
+        "(gateway admin fee is applied at checkout). "
         "The server is provisioned automatically once payment is confirmed.</p>"
     )
     plain = (
@@ -258,12 +242,11 @@ def confirm_content(tier_id: str, days: int, region: str, os_id: str) -> tuple[s
         f"<b>Operating System:</b> {o['label']}\n"
         f"<b>Root access:</b> Full root, password sent in chat\n"
         f"<b>Warranty:</b> {WARRANTY_DAYS} days\n\n"
-        f"Plan price: {fmt_rp(base)}\n"
-        f"Admin fee: {fmt_rp(fee)}\n"
-        f"<b>Total to pay: {fmt_rp(gross)}</b>\n\n"
+        f"Plan price: {fmt_rp(base)}\n\n"
         "<b>Other durations</b>\n"
         f"• 7 days: {fmt_rp(p7)}\n• 14 days: {fmt_rp(p14)}\n• 30 days: {fmt_rp(p30)}\n\n"
-        "Pressing Buy Now creates a QRIS invoice valid for 5 minutes. "
+        "Pressing Buy Now creates a QRIS invoice valid for 5 minutes "
+        "(gateway admin fee is applied at checkout). "
         "The server is provisioned automatically once payment is confirmed."
     )
     return rich, plain

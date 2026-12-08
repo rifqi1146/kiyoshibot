@@ -15,19 +15,6 @@ RATE_CREDIT_PER_RUPIAH = int(os.getenv("CACA_CREDIT_PER_RUPIAH", "100"))
 RATE_INPUT_TOKEN = int(os.getenv("CACA_CREDIT_PER_INPUT_TOKEN", "1"))
 RATE_OUTPUT_TOKEN = int(os.getenv("CACA_CREDIT_PER_OUTPUT_TOKEN", "2"))
 
-GATEWAY_FEE_BPS = int(os.getenv("PAYMENT_FEE_BPS", os.getenv("AXIOM_FEE_BPS", "200")))
-
-
-def calculate_gross_amount(target_net_rp: int, fee_bps: int = GATEWAY_FEE_BPS) -> tuple[int, int]:
-    target = int(target_net_rp)
-    if target <= 0:
-        return 0, 0
-    bps = max(0, min(9900, int(fee_bps)))
-    denom = 10000 - bps
-    gross = (target * 10000 + denom - 1) // denom
-    fee = gross - target
-    return gross, fee
-
 
 PRESET_PACKAGES: dict[int, dict[str, int]] = {
     3000: {"price": 3000, "base": 300000, "bonus": 0, "total": 300000, "days": 7},
