@@ -1,15 +1,28 @@
 import time
 import uuid
 import asyncio
+from collections import OrderedDict
 
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
-from telegram.ext import ContextTypes
+from telegram import (
+    InputMediaPhoto,
+    InputMediaVideo,
+    Update,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
+from telegram.ext import ApplicationHandlerStop, ContextTypes
 from telegram.error import RetryAfter
 from utils.config import OWNER_ID
+from utils.recent_messages import get_media_group, remember as remember_recent_message
 from database.db import db_session
 
 BROADCAST_DB = "data/broadcast.sqlite3"
 BROADCAST_PENDING = {}
+_SEEN_MEDIA_GROUPS: "OrderedDict[tuple[int, str], float]" = OrderedDict()
+
+ALBUM_WAIT_SEC = 2.5
+ALBUM_STABLE_SEC = 0.35
+ALBUM_MAX_ITEMS = 10
 
 
 def _db_init():
@@ -86,46 +99,150 @@ def _mode_label(mode: str) -> str:
 
 
 def _extract_broadcast_text(msg) -> str:
-    raw_text = msg.text or msg.caption or ""
-    raw_text = raw_text.strip()
+    raw_text = (msg.text or msg.caption or "").strip()
 
-    if raw_text.startswith("/broadcast"):
-        return raw_text[len("/broadcast"):].lstrip()
+    if raw_text.lower().startswith("/broadcast"):
+        parts = raw_text.split(None, 1)
+        raw_text = parts[1] if len(parts) > 1 else ""
+    elif getattr(msg, "caption", None):
+        raw_text = msg.caption.strip()
 
-    return raw_text
+    return raw_text.strip()
 
 
-def _extract_broadcast_payload(msg):
+def _media_item(msg) -> dict | None:
+    if getattr(msg, "photo", None):
+        return {"type": "photo", "file_id": msg.photo[-1].file_id}
+    if getattr(msg, "video", None):
+        return {"type": "video", "file_id": msg.video.file_id}
+    return None
+
+
+async def _collect_album(chat_id: int, media_group_id: str | None) -> list:
+    if not media_group_id:
+        return []
+
+    deadline = time.time() + ALBUM_WAIT_SEC
+    last_count = 0
+    stable_since = time.time()
+
+    while time.time() < deadline:
+        count = len(get_media_group(chat_id, media_group_id))
+        if count != last_count:
+            last_count = count
+            stable_since = time.time()
+        elif last_count and (time.time() - stable_since) >= ALBUM_STABLE_SEC:
+            break
+        await asyncio.sleep(0.15)
+
+    return get_media_group(chat_id, media_group_id)[:ALBUM_MAX_ITEMS]
+
+
+def _album_members(chat_id, media_group_id, source) -> list:
+    members = get_media_group(chat_id, media_group_id)
+    source_mid = getattr(source, "message_id", None)
+    if source_mid is not None and not any(getattr(m, "message_id", None) == source_mid for m in members):
+        members = [*members, source]
+    members.sort(key=lambda m: getattr(m, "message_id", 0) or 0)
+    return members[:ALBUM_MAX_ITEMS]
+
+
+def _claim_media_group(chat_id: int, media_group_id: str | None) -> bool:
+    if not media_group_id:
+        return True
+    key = (int(chat_id), str(media_group_id))
+    now = time.time()
+    while _SEEN_MEDIA_GROUPS and len(_SEEN_MEDIA_GROUPS) > 128:
+        _SEEN_MEDIA_GROUPS.popitem(last=False)
+    prev = _SEEN_MEDIA_GROUPS.get(key)
+    if prev is not None and (now - prev) < 30:
+        return False
+    _SEEN_MEDIA_GROUPS[key] = now
+    return True
+
+
+def _inherited_caption(members: list) -> str:
+    for m in members:
+        cap = (getattr(m, "caption_html", None) or getattr(m, "caption", None) or "").strip()
+        if cap:
+            return cap
+    return ""
+
+
+async def _extract_broadcast_payload(msg):
     text = _extract_broadcast_text(msg)
+    source = msg
+    is_reply = False
 
-    if msg.photo:
-        return {
-            "kind": "photo",
-            "file_id": msg.photo[-1].file_id,
-            "text": text,
-        }
+    if not _media_item(msg) and getattr(msg, "reply_to_message", None):
+        source = msg.reply_to_message
+        is_reply = True
 
-    if msg.reply_to_message and msg.reply_to_message.photo:
-        return {
-            "kind": "photo",
-            "file_id": msg.reply_to_message.photo[-1].file_id,
-            "text": text,
-        }
+    group_id = getattr(source, "media_group_id", None)
+    if group_id:
+        if not is_reply:
+            remember_recent_message(msg.chat_id, msg)
+            await _collect_album(getattr(source, "chat_id", None), group_id)
+        members = _album_members(getattr(source, "chat_id", None), group_id, source)
+    else:
+        members = [source]
 
-    return {
-        "kind": "text",
-        "text": text,
-    }
+    if not text and is_reply:
+        text = _inherited_caption(members)
+
+    items = [item for item in (_media_item(m) for m in members) if item]
+
+    if len(items) >= 2:
+        return {"kind": "album", "items": items, "text": text}
+
+    single = items[0] if items else _media_item(source)
+    if single:
+        return {"kind": single["type"], "file_id": single["file_id"], "text": text}
+
+    return {"kind": "text", "text": text}
+
+
+def _album_media(items: list, text: str) -> list:
+    media = []
+    for idx, item in enumerate(items):
+        caption = text if idx == 0 else None
+        kwargs = {"media": item["file_id"]}
+        if caption:
+            kwargs["caption"] = caption
+            kwargs["parse_mode"] = "HTML"
+        if item["type"] == "video":
+            media.append(InputMediaVideo(**kwargs))
+        else:
+            media.append(InputMediaPhoto(**kwargs))
+    return media
 
 
 async def _send_payload(bot, chat_id: int, payload: dict):
     kind = payload.get("kind", "text")
     text = payload.get("text", "") or ""
 
+    if kind == "album":
+        await bot.send_media_group(
+            chat_id=chat_id,
+            media=_album_media(payload["items"], text),
+            disable_notification=True,
+        )
+        return
+
     if kind == "photo":
         await bot.send_photo(
             chat_id=chat_id,
             photo=payload["file_id"],
+            caption=text or None,
+            parse_mode="HTML",
+            disable_notification=True,
+        )
+        return
+
+    if kind == "video":
+        await bot.send_video(
+            chat_id=chat_id,
+            video=payload["file_id"],
             caption=text or None,
             parse_mode="HTML",
             disable_notification=True,
@@ -139,6 +256,17 @@ async def _send_payload(bot, chat_id: int, payload: dict):
         disable_web_page_preview=True,
         disable_notification=True,
     )
+
+
+def _payload_summary(payload: dict) -> str:
+    kind = payload.get("kind", "text")
+    if kind == "album":
+        return f"Album ({len(payload.get('items') or [])} media)"
+    if kind == "photo":
+        return "Photo"
+    if kind == "video":
+        return "Video"
+    return "Text"
 
 
 async def _edit_preview_message(message, payload: dict, mode: str | None = None, finished: tuple[int, int] | None = None):
@@ -157,7 +285,7 @@ async def _edit_preview_message(message, payload: dict, mode: str | None = None,
             f"Failed: <b>{failed}</b>"
         )
 
-    if kind == "photo":
+    if kind in ("photo", "video"):
         caption_parts = [header]
         if mode and not finished:
             caption_parts.append(f"<b>Target:</b> {_mode_label(mode)}")
@@ -177,6 +305,8 @@ async def _edit_preview_message(message, payload: dict, mode: str | None = None,
     text_parts = [header]
     if mode and not finished:
         text_parts.append(f"<b>Target:</b> {_mode_label(mode)}")
+    if kind == "album":
+        text_parts.append(f"<b>Attachment:</b> {_payload_summary(payload)}")
     if text:
         text_parts.append(text)
     if not mode and not finished:
@@ -191,6 +321,51 @@ async def _edit_preview_message(message, payload: dict, mode: str | None = None,
     )
 
 
+async def _send_preview(msg, payload: dict, bid: str):
+    text = payload.get("text", "") or ""
+    kind = payload["kind"]
+
+    if kind == "album":
+        await msg.reply_media_group(
+            media=_album_media(payload["items"], text),
+            disable_notification=True,
+        )
+        return await msg.reply_text(
+            "<b>Broadcast Preview</b>\n\n"
+            f"<b>Attachment:</b> {_payload_summary(payload)}\n\n"
+            + (f"{text}\n\n" if text else "")
+            + "<i>This message has not been sent yet.</i>\n"
+            + "<i>Select target below.</i>",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=_broadcast_keyboard(bid),
+        )
+
+    if kind in ("photo", "video"):
+        sender = msg.reply_photo if kind == "photo" else msg.reply_video
+        return await sender(
+            **{kind: payload["file_id"]},
+            caption=(
+                "<b>Broadcast Preview</b>\n\n"
+                + (f"{text}\n\n" if text else "")
+                + "<i>This message has not been sent yet.</i>\n"
+                + "<i>Select target below.</i>"
+            ),
+            parse_mode="HTML",
+            reply_markup=_broadcast_keyboard(bid),
+        )
+
+    return await msg.reply_text(
+        "<b>Broadcast Preview</b>\n\n"
+        f"{text}\n\n"
+        "<i>This message has not been sent yet.</i>\n"
+        "<i>Select target below.</i>",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=_broadcast_keyboard(bid),
+    )
+
+
 async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     msg = update.message
@@ -201,11 +376,25 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg:
         return
 
-    payload = _extract_broadcast_payload(msg)
+    caption_text = (getattr(msg, "caption", None) or "").strip()
+    from_caption = bool(_media_item(msg) and caption_text.lower().startswith("/broadcast"))
+    if from_caption and not _claim_media_group(msg.chat_id, getattr(msg, "media_group_id", None)):
+        raise ApplicationHandlerStop
+
+    payload = await _extract_broadcast_payload(msg)
     text = payload.get("text", "") or ""
 
     if payload["kind"] == "text" and not text:
-        return await msg.reply_text("Message is empty.")
+        await msg.reply_text("Message is empty.")
+        if from_caption:
+            raise ApplicationHandlerStop
+        return
+
+    if payload["kind"] in ("photo", "video", "album") and len(text) > 1024:
+        await msg.reply_text("Caption is too long (max 1024 characters for media).")
+        if from_caption:
+            raise ApplicationHandlerStop
+        return
 
     _cleanup_pending()
 
@@ -218,29 +407,9 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "ts": time.time(),
     }
 
-    if payload["kind"] == "photo":
-        await msg.reply_photo(
-            photo=payload["file_id"],
-            caption=(
-                "<b>Broadcast Preview</b>\n\n"
-                + (f"{text}\n\n" if text else "")
-                + "<i>This message has not been sent yet.</i>\n"
-                + "<i>Select target below.</i>"
-            ),
-            parse_mode="HTML",
-            reply_markup=_broadcast_keyboard(bid),
-        )
-        return
-
-    await msg.reply_text(
-        "<b>Broadcast Preview</b>\n\n"
-        f"{text}\n\n"
-        "<i>This message has not been sent yet.</i>\n"
-        "<i>Select target below.</i>",
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-        reply_markup=_broadcast_keyboard(bid),
-    )
+    await _send_preview(msg, payload, bid)
+    if from_caption:
+        raise ApplicationHandlerStop
 
 
 async def _edit_broadcast_status(message, text: str):
@@ -275,26 +444,30 @@ async def _deliver_broadcast(bot, targets: list[int], payload: dict) -> tuple[in
 
 
 async def _finish_broadcast_message(message, payload: dict, mode: str, sent: int, failed: int):
+    kind = payload.get("kind", "text")
+    text = payload.get("text", "") or ""
+    summary = (
+        "<b>Broadcast finished</b>\n\n"
+        f"<b>Target:</b> {_mode_label(mode)}\n"
+        f"Sent: <b>{sent}</b>\n"
+        f"Failed: <b>{failed}</b>"
+    )
+    if kind == "album":
+        summary += f"\n\n<b>Attachment:</b> {_payload_summary(payload)}"
+        if text:
+            summary += f"\n\n{text}"
+    elif kind in ("photo", "video"):
+        if text:
+            summary += f"\n\n{text}"
+    else:
+        summary += f"\n\n<b>Message:</b>\n{text}"
+
     try:
-        if payload.get("kind") == "photo":
-            text = payload.get("text", "") or ""
-            caption = (
-                "<b>Broadcast finished</b>\n\n"
-                f"<b>Target:</b> {_mode_label(mode)}\n"
-                f"Sent: <b>{sent}</b>\n"
-                f"Failed: <b>{failed}</b>"
-            )
-            if text:
-                caption += f"\n\n{text}"
-            await message.edit_caption(caption=caption, parse_mode="HTML")
+        if kind in ("photo", "video"):
+            await message.edit_caption(caption=summary, parse_mode="HTML")
         else:
             await message.edit_text(
-                "<b>Broadcast finished</b>\n\n"
-                f"<b>Target:</b> {_mode_label(mode)}\n"
-                f"Sent: <b>{sent}</b>\n"
-                f"Failed: <b>{failed}</b>\n\n"
-                "<b>Message:</b>\n"
-                f"{payload.get('text', '')}",
+                summary,
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )

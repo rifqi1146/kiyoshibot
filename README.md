@@ -187,7 +187,7 @@ captcha-backed web verification for new members.
 | `/helpowner` | Rich reference split into System / AI & Proxy / Caca AI / Access & Users / Data & Media |
 | `/stats` | Live process, hardware, and runtime dashboard |
 | `/backup`, `/restore`, `/autobackup` | Database snapshots and a 6-hour automatic job |
-| `/broadcast` | Message every known user or group |
+| `/broadcast` | Message every known user or group (text, photo, video, or album) |
 | `/reload` | Hot module reload without dropping the process |
 | `/restart`, `/reboot` | In-place respawn via `os.execv` |
 | `/update` | `git pull` then hot reload |
@@ -382,7 +382,7 @@ connection timeout. Connections without `busy_timeout` raise
 | `restart.py` | `/restart`, `/reboot` in-place via `os.execv` (same PID). |
 | `update.py` | `/update` git fetch/pull then hot reload. |
 | `backup.py` | `/backup`, `/restore`, `/autobackup` with a 6-hour scheduled job. |
-| `broadcast.py` | `/broadcast` to users and groups. |
+| `broadcast.py` | `/broadcast` to users and groups: text, photo, video, and photo/video albums (caption `/broadcast …` on the first album item, or reply `/broadcast` to an album). |
 | `blacklist.py` | Message gate on group `-100` and callback gate on group `-99`, both raising `ApplicationHandlerStop`. |
 | `cookies.py` | `/cookies` Netscape-format `cookies.txt` upload (512 KB cap, atomic `os.replace`). |
 | `collector.py` | Throttled group/user metadata collector (`COLLECT_TTL_SEC`, capped seen-set). |

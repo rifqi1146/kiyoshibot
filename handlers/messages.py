@@ -2,6 +2,7 @@ from telegram import Update
 from telegram.ext import MessageHandler, ChatMemberHandler, TypeHandler, ContextTypes, filters
 
 from handlers.blacklist import blacklist_message_gate
+from handlers.broadcast import broadcast_cmd
 from handlers.caca import caca_cmd
 from handlers.vps.account_cmd import account_input_handler
 from handlers.vps.firewall import firewall_input_handler
@@ -36,6 +37,12 @@ AI_REPLY_FILTER = (
         | filters.Sticker.ALL
     )
     & ~filters.COMMAND
+)
+
+BROADCAST_CAPTION_FILTER = (
+    filters.CAPTION
+    & (filters.PHOTO | filters.VIDEO)
+    & filters.CaptionRegex(r"(?i)^/broadcast(?:@[A-Za-z0-9_]+)?(?:\s|$)")
 )
 
 CACA_CAPTION_FILTER = (
@@ -112,6 +119,10 @@ def register_messages(app):
     app.add_handler(
         MessageHandler(filters.ALL, blacklist_message_gate),
         group=-100,
+    )
+    app.add_handler(
+        MessageHandler(BROADCAST_CAPTION_FILTER, broadcast_cmd),
+        group=-97,
     )
     app.add_handler(
         MessageHandler(filters.TEXT | filters.CAPTION, aibill_text_handler),

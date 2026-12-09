@@ -101,6 +101,25 @@ def get_slice_after(chat_id, message_id, count: int) -> list:
     return items[idx : idx + count]
 
 
+def get_media_group(chat_id, media_group_id) -> list:
+    if not media_group_id:
+        return []
+    try:
+        key = int(chat_id)
+    except (TypeError, ValueError):
+        return []
+
+    dq = _store.get(key)
+    if not dq:
+        return []
+
+    items = [
+        m for m in dq
+        if getattr(m, "media_group_id", None) == media_group_id
+    ]
+    items.sort(key=lambda m: getattr(m, "message_id", 0) or 0)
+    return items
+
 def forget(chat_id) -> None:
     try:
         _store.pop(int(chat_id), None)
