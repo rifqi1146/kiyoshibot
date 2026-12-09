@@ -37,10 +37,15 @@ def init_db():
                 provider_expires_at REAL,
                 deadline            REAL NOT NULL,
                 paid_at             REAL,
-                qr_url              TEXT
+                qr_url              TEXT,
+                product             TEXT NOT NULL DEFAULT 'premium'
             )
             """
         )
+        if con.execute(
+            "SELECT 1 FROM pragma_table_info('payments') WHERE name = 'product'"
+        ).fetchone() is None:
+            con.execute("ALTER TABLE payments ADD COLUMN product TEXT NOT NULL DEFAULT 'premium'")
         if con.execute(
             "SELECT 1 FROM pragma_table_info('payments') WHERE name = 'qr_url'"
         ).fetchone() is None:
@@ -71,6 +76,7 @@ def save_invoice(
     provider_expires_at: float | None,
     deadline: float,
     qr_url: str | None = None,
+    product: str = "premium",
 ) -> dict:
     con = _db()
     try:
@@ -79,8 +85,8 @@ def save_invoice(
             INSERT OR REPLACE INTO payments (
                 short_id, qris_id, trx_id, user_id, chat_id, message_id,
                 amount, fee_amount, net_amount, status, created_at,
-                provider_expires_at, deadline, paid_at, qr_url
-            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, 'PENDING', ?, ?, ?, NULL, ?)
+                provider_expires_at, deadline, paid_at, qr_url, product
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, 'PENDING', ?, ?, ?, NULL, ?, ?)
             """,
             (
                 short_id, qris_id, trx_id, int(user_id), int(chat_id),
@@ -89,6 +95,7 @@ def save_invoice(
                 provider_expires_at,
                 float(deadline),
                 qr_url,
+                product,
             ),
         )
         con.commit()
@@ -134,14 +141,14 @@ def get_by_qris(qris_id: str) -> dict | None:
         con.close()
 
 
-def active_for_user(user_id: int) -> dict | None:
+def active_for_user(user_id: int, product: str = "premium") -> dict | None:
     con = _db()
     try:
         con.row_factory = sqlite3.Row
         row = con.execute(
-            "SELECT * FROM payments WHERE user_id=? AND status='PENDING' "
+            "SELECT * FROM payments WHERE user_id=? AND product=? AND status='PENDING' "
             "AND deadline>? ORDER BY created_at DESC LIMIT 1",
-            (int(user_id), time.time()),
+            (int(user_id), product, time.time()),
         ).fetchone()
         return dict(row) if row else None
     finally:

@@ -224,6 +224,15 @@ async def _group_label(bot, group_id: int, fallback: str = ""):
     return html.escape(title or str(group_id))
 
 
+_PAYMENT_COMMANDS = frozenset({"rmblacklistme"})
+
+def _is_payment_deeplink(msg) -> bool:
+    text = (getattr(msg, "text", None) or "").strip()
+    parts = text.split()
+    if len(parts) < 2:
+        return False
+    return parts[0].split("@", 1)[0].lower() == "/start" and parts[1] == "rmblacklistme"
+
 def _is_welcome_verify_message(msg) -> bool:
     if getattr(msg, "new_chat_members", None):
         return True
@@ -252,7 +261,9 @@ async def blacklist_message_gate(update: Update, context: ContextTypes.DEFAULT_T
         raise ApplicationHandlerStop
     if not is_blacklisted(user.id):
         return
-    if _is_welcome_verify_message(msg):
+    if _is_welcome_verify_message(msg) or _is_payment_deeplink(msg):
+        return
+    if cmd in _PAYMENT_COMMANDS and is_bot_cmd:
         return
     if is_bot_cmd:
         await reply_in_topic(msg, BLACKLIST_TEXT, parse_mode="HTML", reply_to_message_id=msg.message_id)
@@ -269,7 +280,8 @@ async def blacklist_callback_gate(update: Update, context: ContextTypes.DEFAULT_
         await query.answer("Bot is disabled in this group. Please contact the owner to reactivate it.", show_alert=True)
         raise ApplicationHandlerStop
     if is_blacklisted(user.id):
-        if str(getattr(query, "data", "") or "").startswith("vmethod:"):
+        data = str(getattr(query, "data", "") or "")
+        if data.startswith("vmethod:") or data.startswith("qris:"):
             return
         await query.answer("You have been blacklisted.", show_alert=True)
         raise ApplicationHandlerStop

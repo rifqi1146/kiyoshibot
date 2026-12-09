@@ -34,6 +34,7 @@ BOT_COMMANDS = [
     ("aidetect", "Detect AI-generated image"),
     ("aitext", "Detect AI-generated text"),
     ("buypremium", "Buy premium via QRIS"),
+    ("rmblacklistme", "Pay to remove your blacklist"),
     ("donate", "Support bot"),
     ("help", "Show help menu"),
     ("settings", "User settings"),

@@ -203,6 +203,7 @@ HELP_TEXT = {
         "- `/whoisdomain <domain>`: Detailed WHOIS domain registration data\n"
         "- `/reminder <time> <text>`: Set a scheduled alert reminder\n"
         "- `/buypremium`: Purchase premium membership via QRIS\n"
+        "- `/rmblacklistme`: Pay to remove an active blacklist\n"
         "- `/premiumbenefit`: View premium perks and unlocked domains"
     ),
 

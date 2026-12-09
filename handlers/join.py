@@ -233,6 +233,13 @@ def _is_verify_deeplink(update: Update) -> bool:
     return parts[1].startswith("verify_")
 
 
+def _is_payment_deeplink(update: Update) -> bool:
+    msg = update.effective_message
+    parts = (getattr(msg, "text", None) or "").strip().split()
+    if len(parts) < 2:
+        return False
+    return parts[0].split("@", 1)[0].lower() == "/start" and parts[1] == "rmblacklistme"
+
 async def command_join_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from telegram.ext import ApplicationHandlerStop
 
@@ -243,7 +250,9 @@ async def command_join_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if name not in _registered_commands():
         return
 
-    if name == "start" and _is_verify_deeplink(update):
+    if name == "start" and (_is_verify_deeplink(update) or _is_payment_deeplink(update)):
+        return
+    if name == "rmblacklistme":
         return
 
     user = update.effective_user

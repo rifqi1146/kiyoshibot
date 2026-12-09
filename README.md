@@ -310,7 +310,7 @@ kiyoshibot/
 │   ├── manga/                    Multi-source manga reader and PDF export
 │   ├── moderation/               Group admin actions, permissions, sudo tiers
 │   ├── stats/                    Owner dashboard (process, hardware, runtime telemetry)
-│   ├── payment/                  /buypremium QRIS flow
+│   ├── payment/                  QRIS flow (/buypremium, /rmblacklistme)
 │   ├── moviebox/ anichin/ nekopoi/ punishworld/ simontok/ cosxplay/
 │   ├── retrotubeexplorer/ drakor/ firmware/ asupan/
 │   └── (top-level command modules — see the section below)
@@ -342,7 +342,7 @@ connection timeout. Connections without `busy_timeout` raise
 |:--|:--|
 | `db.py` | Shared connection factory and `db_session` context manager. |
 | `download_db.py` | Per-user download counters and quota lookups. |
-| `payment_db.py` | `/buypremium` invoice store (`data/payments.sqlite3`). |
+| `payment_db.py` | QRIS invoice store for every product (`data/payments.sqlite3`, `product` column). |
 | `caca_billing_db.py` | Caca credit ledger: `caca_invoices`, `caca_credit_lots`, `caca_reservations`, `caca_usage_logs`, `caca_audit_logs`, `caca_settings` in `data/caca_billing.sqlite3`. FEFO consumption, atomic `BEGIN IMMEDIATE` reservations, idempotent fulfilment. |
 | `caca_db.py` | Persona mode per user plus the premium user registry (`premium_users` in `data/caca.sqlite3`). |
 | `moderation_db.py` | Per-group moderation config, warn counters, mute state. |
@@ -403,7 +403,7 @@ connection timeout. Connections without `busy_timeout` raise
 | `groq.py` | `/groq` with RAG context and memory window. |
 | `donate.py` / `groups.py` / `reminder.py` / `share.py` / `delete.py` | Support link, group listing, scheduler, gallery, deletion. |
 | `ping.py` | `/ping` latency plus `/cancel` which aborts pending firewall and account input flows. |
-| `start.py` | `/start`, deep links (`vps`, `myvps`, `buypremium`, `verify_<token>`). |
+| `start.py` | `/start`, deep links (`vps`, `myvps`, `buypremium`, `rmblacklistme`, `verify_<token>`). |
 | `help.py` / `helpowner.py` | Public help menu (Rich) and owner reference (Rich, 5 categories, `OWNER_ID` locked). |
 | `fasttelethon.py` / `uploadengine.py` | Upload engine selection (MTProto Telethon / Pyrofork). |
 | `__init__.py` | Package initializer. |
@@ -525,7 +525,9 @@ with Poppins), `runtime_info.py`, `system_info.py`, `diagnostics.py`
 
 | Module | Responsibility |
 |:--|:--|
-| `buypremium.py` | Dynamic QRIS checkout through Kiyoshi Payment, local QR rendering with `qrcode`, `Pay on Website` link, 15-second polling with a hard 5-minute deadline, and manual refresh. |
+| `qris.py` | Generic dynamic QRIS checkout through Kiyoshi Payment: local QR rendering with `qrcode`, `Pay on Website` link, 15-second polling with a hard 5-minute deadline, manual refresh, and per-product delivery on payment. |
+| `buypremium.py` | Premium product wrapper over `qris.py` (`PREMIUM_PRICE`). |
+| `unblacklist.py` | Blacklist-removal product wrapper over `qris.py` (`RM_BLACKLIST_PRICE`); payment removes the blacklist. |
 | `notify.py` | Owner transaction feed: one template for every product (`premium`, `caca`, `vps`) and every event (`new`, `success`, `expired`, `cancelled`, `failed`), delivered to all `BOT_OWNER_ID` entries. |
 | `__init__.py` | Re-exports the Kiyoshi Payment client surface (`create_qris`, `check_payment`, `fetch_payment`, `cancel_payment`, `configured`, `verify_webhook`, `KiyoshiPayError`). |
 
@@ -1075,6 +1077,7 @@ Every selling flow issues a dynamic **Kiyoshi Payment** QRIS.
 | Flow | Command | DB | What is sold |
 |:--|:--|:--|:--|
 | Premium | `/buypremium` | `data/payments.sqlite3` | Premium membership at `PREMIUM_PRICE` |
+| Blacklist removal | `/rmblacklistme` | `data/payments.sqlite3` | Removes an active user blacklist at `RM_BLACKLIST_PRICE` |
 | Caca credits | `/cacatopup`, `/buycaca` | `data/caca_billing.sqlite3` | Chat credits in preset or custom packages |
 | VPS | `/vps` | `data/vps.sqlite3` | EC2 instances |
 
@@ -1397,6 +1400,7 @@ mandatory. Everything else degrades gracefully when absent.
 | `KIYOSHI_PAY` | — | Server-side API key (`kp_live_...` / `kp_test_...`). |
 | `KIYOSHI_PAY_WEBHOOK_SECRET` | — | Optional webhook signing secret. |
 | `PREMIUM_PRICE` | 20000 | `/buypremium` plan price in rupiah (gateway adds its fee) |
+| `RM_BLACKLIST_PRICE` | 15000 | `/rmblacklistme` price in rupiah (gateway adds its fee) |
 
 ### Telegram infra and community
 

@@ -13,6 +13,7 @@ PRODUCT_NAMES = {
     "premium": "Premium Membership",
     "caca": "Caca Chat Credits",
     "vps": "AWS VPS Instance",
+    "unblacklist": "Blacklist Removal",
 }
 
 _RESERVED_KEYS = frozenset({"user_name", "username"})

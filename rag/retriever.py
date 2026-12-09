@@ -37,6 +37,7 @@ BOT_INTENT_KEYWORDS = {
     "bot", "kiyoshi", "kiyoshibot", "fitur", "command", "perintah", "bantuan",
     "downloader", "download", "unduh", "details", "metadata", "premium", "buypremium", "qris", "bayar",
     "harga", "vip", "benefit", "premiumbenefit", "iklan", "ads", "sponsor",
+    "blacklist", "rmblacklistme", "unblacklist", "hapus blacklist",
     "grup", "admin", "moderasi", "moderation", "ban", "unban", "kick", "mute", "unmute",
     "bisu", "bisukan", "bungkam", "tendang", "keluarkan", "usir", "depak", "blokir",
     "tool", "tools", "moderator",

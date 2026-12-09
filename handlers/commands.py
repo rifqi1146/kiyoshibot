@@ -6,6 +6,7 @@ from handlers.blacklist import blacklist_cmd
 from handlers.broadcast import broadcast_cmd
 from handlers.cookies import cookies_cmd
 from handlers.payment.buypremium import buypremium_cmd
+from handlers.payment.unblacklist import rmblacklistme_cmd
 from handlers.vps import (
     addawsaccount_cmd,
     delawsaccount_cmd,
@@ -133,6 +134,7 @@ COMMAND_HANDLERS = [
     ("blacklist", blacklist_cmd, False),
     ("broadcast", broadcast_cmd, False),
     ("buypremium", buypremium_cmd, False),
+    ("rmblacklistme", rmblacklistme_cmd, False),
     ("buycaca", cacatopup_cmd, False),
     ("caca", caca_cmd, False),
     ("cacaadmin", cacaadmin_cmd, False),

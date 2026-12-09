@@ -54,6 +54,7 @@ KIYOSHI_PAY_KEY = os.getenv("KIYOSHI_PAY", "").strip()
 KIYOSHI_PAY_WEBHOOK_SECRET = os.getenv("KIYOSHI_PAY_WEBHOOK_SECRET", "").strip()
 
 PREMIUM_PRICE = int(os.getenv("PREMIUM_PRICE", os.getenv("AXIOM_PREMIUM_AMOUNT", "20000")))
+RM_BLACKLIST_PRICE = int(os.getenv("RM_BLACKLIST_PRICE", "15000"))
 
 FONT_DIR = os.getenv("FONT_DIR")
 
