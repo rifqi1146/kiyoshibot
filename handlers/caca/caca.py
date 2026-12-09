@@ -7,7 +7,7 @@ import random
 import html
 import logging
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 from handlers.join import require_join_or_block
@@ -16,10 +16,9 @@ from utils import web_tools
 from .caca_prompt import PERSONAS
 from utils.timectx import time_context
 from database import caca_db
-from database import caca_billing_db
-from utils.config import OWNER_ID
 from utils import caca_memory
-from utils.menu_lock import register_message_owner
+from handlers.ai import credits as ai_credits
+from handlers.ai.billing import reply_no_credit as ai_reply_no_credit
 
 logger = logging.getLogger(__name__)
 
@@ -473,20 +472,6 @@ def set_provider(name: str) -> bool:
 
 
 
-def _estimate_tokens(messages: list[dict]) -> int:
-    chars = 0
-    for item in messages or []:
-        if not isinstance(item, dict):
-            continue
-        content = item.get("content")
-        if isinstance(content, str):
-            chars += len(content)
-        elif isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    chars += len(part["text"])
-    return max(1, chars // 4)
-
 async def _extra_payload() -> dict:
     extra = {"top_p": 0.95}
     if CACA_REASONING_EFFORT:
@@ -799,76 +784,6 @@ def _build_persona_messages(system_prompt: str, history: list, user_prompt: str,
     return messages
 
 
-def _billing_access_allowed(user_id: int) -> bool:
-    if int(user_id) in OWNER_ID:
-        return True
-    try:
-        return caca_billing_db.is_freecaca_enabled()
-    except Exception as e:
-        logger.warning("freecaca check failed | err=%r", e)
-        return False
-
-
-async def _reply_no_credit(context, msg):
-    total_expired = 0
-    try:
-        bal = await asyncio.to_thread(caca_billing_db.get_user_balance, msg.from_user.id)
-        total_expired = bal.get("expired_credits", 0)
-    except Exception as e:
-        logger.warning("Balance read for no-credit notice failed | err=%r", e)
-
-    lines = [
-        "Hai sayang... credit Caca kamu sudah habis atau masa aktifnya berakhir nih.",
-        "",
-    ]
-    if total_expired:
-        lines.append(f"<b>Credit kedaluwarsa:</b> <code>{total_expired:,}</code>".replace(",", "."))
-    lines.extend([
-        "Top up dulu yuk biar kita bisa ngobrol lagi.",
-        "",
-        "Pakai <code>/cacatopup</code> atau tekan tombol di bawah.",
-    ])
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Beli Credit Caca", callback_data="cacabill:new")],
-        [InlineKeyboardButton("Cek Saldo", callback_data="cacabill:bal")],
-    ])
-    sent = await _reply_thread(context.bot, msg, "\n".join(lines), parse_mode="HTML", reply_markup=kb)
-    if sent and msg.from_user:
-        register_message_owner(msg.chat_id, sent.message_id, msg.from_user.id)
-    return sent
-
-async def _settle_billing(user_id: int, chat_id: int, reservation_id: str | None, billing: dict, messages: list[dict], billed: bool, model: str | None = None):
-    usage = (billing or {}).get("usage") or {}
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
-    if prompt_tokens <= 0 and completion_tokens <= 0:
-        prompt_tokens = _estimate_tokens(messages)
-        logger.warning("Caca usage missing, using estimate | user_id=%s est_input=%s", user_id, prompt_tokens)
-
-    try:
-        cost = await asyncio.to_thread(
-            caca_billing_db.settle_usage,
-            user_id=user_id,
-            chat_id=chat_id,
-            reservation_id=reservation_id,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            model=model or CACA_MODEL,
-            is_billed=billed,
-        )
-        logger.info(
-            "Caca settled | user_id=%s billed=%s prompt=%s completion=%s cost=%s credits",
-            user_id, billed, prompt_tokens, completion_tokens, cost,
-        )
-    except Exception as e:
-        logger.error("Caca settle failed | user_id=%s err=%r", user_id, e, exc_info=True)
-        if reservation_id:
-            try:
-                await asyncio.to_thread(caca_billing_db.release_reservation, reservation_id)
-            except Exception as re:
-                logger.warning("Reservation release after settle failure failed | err=%r", re)
-
-
 async def _extract_caca_input(context, msg, user_id: int, text: str, caption: str, text_cmd, caption_cmd, em: str):
     prompt = ""
     fresh_session = False
@@ -1006,8 +921,7 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     stop = None
     typing = None
-    reservation_id = None
-    billed = False
+    turn = None
 
     try:
         extracted = await _extract_caca_input(context, msg, user_id, text, caption, text_cmd, caption_cmd, em)
@@ -1015,17 +929,9 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         prompt, fresh_session, media_label, image_urls = extracted
 
-        if not _billing_access_allowed(user_id):
-            if not caca_billing_db.has_active_credit(user_id, min_credits=caca_billing_db.MIN_CREDITS_TO_CHAT):
-                return await _reply_no_credit(context, msg)
-            reservation_id = await asyncio.to_thread(
-                caca_billing_db.reserve_credits,
-                user_id,
-                caca_billing_db.RESERVE_AMOUNT,
-            )
-            if reservation_id is None:
-                return await _reply_no_credit(context, msg)
-            billed = True
+        turn = await ai_credits.begin_turn(user_id)
+        if turn.denied:
+            return await ai_reply_no_credit(context, msg, source="caca")
 
         bot_info = await _bot_context(prompt)
         history = [] if fresh_session else await caca_memory.get_history(user_id)
@@ -1055,7 +961,8 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_dm = getattr(msg.chat, "type", None) == "private" or msg.chat_id > 0
         if is_dm:
             await _caca_stream_dm(update, context, msg, user_id, history, memory_prompt, messages, billing=billing, model=model, mode=mode)
-            await _settle_billing(user_id, msg.chat_id, reservation_id, billing, messages, billed, model=model)
+            await ai_credits.settle_turn(turn, chat_id=msg.chat_id, usage=billing.get("usage"), model=model, messages=messages)
+            turn = None
             return
 
         stop = asyncio.Event()
@@ -1066,14 +973,11 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             messages, billing, model, mode, mod_active, stop,
         )
         await _stop_typing_task(stop, typing)
-        await _settle_billing(user_id, msg.chat_id, reservation_id, billing, messages, billed, model=model)
+        await ai_credits.settle_turn(turn, chat_id=msg.chat_id, usage=billing.get("usage"), model=model, messages=messages)
+        turn = None
 
     except Exception as e:
-        if reservation_id:
-            try:
-                await asyncio.to_thread(caca_billing_db.release_reservation, reservation_id)
-            except Exception as re:
-                logger.warning("Release reservation failed | res=%s err=%r", reservation_id, re)
+        await ai_credits.release_turn(turn)
         await _stop_typing_task(stop, typing)
         await _reply_thread(context.bot, msg, f"{em} Error: {html.escape(str(e))}", parse_mode="HTML")
 

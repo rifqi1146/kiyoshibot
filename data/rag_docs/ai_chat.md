@@ -16,7 +16,7 @@ KiyoshiBot dilengkapi beberapa model AI canggih yang bisa diajak ngobrol, tanya 
 - Caca juga tahu fitur-fitur KiyoshiBot. Kalau ditanya soal fitur bot, Caca menjawab sesuai karakternya sendiri (bukan mode bantuan teknis).
 - Cara lanjut ngobrol: reply pesan terakhir Caca, tidak perlu ketik `/caca` lagi.
 - Di grup, Caca hanya aktif jika admin sudah mengaktifkannya dengan `/cacaa enable`.
-- Caca menggunakan sistem Credit berbasis token pemakaian AI. Top-up credit melalui `/cacatopup` atau `/buycaca`, dan cek saldo melalui `/cacasaldo`.
+- `/ask` dan `/caca` memakai sistem AI Credit gabungan berbasis token. Setiap pengguna mendapat free tier 10 chat per hari untuk `/ask` dan `/caca` (kuota yang sama, habis dipakai bersama), dan kuota di-reset otomatis setiap 00:00 WIB. Setelah kuota harian habis, top-up lewat `/aitopup` atau `/buyai` (setiap pembelian otomatis mengaktifkan Premium sesuai durasi paket). Cek sisa credit, sisa free tier hari ini, dan status Premium lewat `/aisaldo`.
 
 ## Caca & AI Moderation di Grup
 - Caca punya tool moderasi nyata di grup: mute, unmute, ban, unban, kick, promote, demote, dan tag anggota.
@@ -29,7 +29,7 @@ KiyoshiBot dilengkapi beberapa model AI canggih yang bisa diajak ngobrol, tanya 
 - Pembayaran via QRIS otomatis. Setiap top-up memiliki masa berlaku (7-30 hari) per transaksi (multi-lot FEFO).
 
 ## Ganti Persona Caca (/mode)
-Fitur ini terbuka untuk pengguna yang memiliki saldo credit Caca aktif (atau saat akses Caca gratis sedang aktif). Mengubah kepribadian Caca:
+Fitur ini terbuka untuk pengguna yang masih punya free tier hari ini atau saldo AI Credit aktif (atau saat akses AI gratis sedang aktif). Mengubah kepribadian Caca:
 - `/mode` (tanpa argumen): lihat persona yang sedang aktif.
 - `/mode default`: santai, ramah, dan playful.
 - `/mode toxic`: kasar dan suka menghina.

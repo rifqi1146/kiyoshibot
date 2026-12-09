@@ -3,6 +3,7 @@ import os
 import sqlite3
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from database.db import db_session
@@ -14,7 +15,6 @@ DB_PATH = "data/caca_billing.sqlite3"
 RATE_CREDIT_PER_RUPIAH = int(os.getenv("CACA_CREDIT_PER_RUPIAH", "100"))
 RATE_INPUT_TOKEN = int(os.getenv("CACA_CREDIT_PER_INPUT_TOKEN", "1"))
 RATE_OUTPUT_TOKEN = int(os.getenv("CACA_CREDIT_PER_OUTPUT_TOKEN", "2"))
-
 
 PRESET_PACKAGES: dict[int, dict[str, int]] = {
     3000: {"price": 3000, "base": 300000, "bonus": 0, "total": 300000, "days": 7},
@@ -28,8 +28,23 @@ CUSTOM_MIN_AMOUNT = 3000
 CUSTOM_MAX_AMOUNT = 200000
 ALLOWED_CUSTOM_DAYS = (7, 14, 21, 30)
 
+RATE_KEYS = (
+    "rate_credit_per_rupiah",
+    "rate_input_token",
+    "rate_output_token",
+    "custom_min",
+    "custom_max",
+)
+PACKAGE_KEYS = tuple(PRESET_PACKAGES)
+PRICE_SETTING_KEYS = RATE_KEYS
+
+_PRICING_CACHE: tuple[str, dict[str, int]] | None = None
+
 MIN_CREDITS_TO_CHAT = int(os.getenv("CACA_MIN_CREDITS_TO_CHAT", "50"))
 RESERVE_AMOUNT = int(os.getenv("CACA_RESERVE_AMOUNT", "2000"))
+FREE_CHAT_LIMIT = min(int(os.getenv("AI_FREE_CHAT_LIMIT", "10")), 10)
+FREE_PROMPT_LIMIT = FREE_CHAT_LIMIT
+WIB = timezone(timedelta(hours=7))
 
 _FREECACA_CACHE: bool | None = None
 
@@ -138,6 +153,21 @@ def init_db():
         )
         con.execute(
             """
+            CREATE TABLE IF NOT EXISTS ai_free_usage (
+                user_id             INTEGER PRIMARY KEY,
+                usage_date          TEXT NOT NULL DEFAULT '',
+                prompts_used        INTEGER NOT NULL DEFAULT 0,
+                first_used_at       REAL NOT NULL,
+                last_used_at        REAL NOT NULL
+            )
+            """
+        )
+        try:
+            con.execute("ALTER TABLE ai_free_usage ADD COLUMN usage_date TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError as e:
+            log.debug("Skipping ai_free_usage migration: %r", e)
+        con.execute(
+            """
             CREATE TABLE IF NOT EXISTS caca_settings (
                 key                 TEXT PRIMARY KEY,
                 value               TEXT NOT NULL,
@@ -146,6 +176,15 @@ def init_db():
             """
         )
 
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ai_pricing (
+                key                 TEXT PRIMARY KEY,
+                value               INTEGER NOT NULL,
+                updated_at          REAL NOT NULL
+            )
+            """
+        )
         con.execute("CREATE INDEX IF NOT EXISTS idx_caca_lots_user ON caca_credit_lots(user_id, status, expires_at)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_caca_invoices_user ON caca_invoices(user_id, status)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_caca_reservations_user ON caca_reservations(user_id, status)")
@@ -153,29 +192,32 @@ def init_db():
         con.commit()
 
 
-def is_freecaca_enabled() -> bool:
+def is_freeai_enabled() -> bool:
     global _FREECACA_CACHE
     if _FREECACA_CACHE is not None:
         return _FREECACA_CACHE
     try:
         with db_session(DB_PATH) as con:
-            row = con.execute("SELECT value FROM caca_settings WHERE key = 'freecaca' LIMIT 1").fetchone()
+            row = con.execute(
+                "SELECT value FROM caca_settings WHERE key IN ('freeai', 'freecaca') "
+                "ORDER BY CASE key WHEN 'freeai' THEN 0 ELSE 1 END LIMIT 1"
+            ).fetchone()
             val = (row[0] == "1") if row else False
             _FREECACA_CACHE = val
             return val
     except Exception as e:
-        log.warning("Failed to read freecaca setting | err=%r", e)
+        log.warning("Failed to read freeai setting | err=%r", e)
         return False
 
 
-def set_freecaca_enabled(enabled: bool) -> None:
+def set_freeai_enabled(enabled: bool) -> None:
     global _FREECACA_CACHE
     _FREECACA_CACHE = bool(enabled)
     with db_session(DB_PATH) as con:
         con.execute(
             """
             INSERT INTO caca_settings (key, value, updated_at)
-            VALUES ('freecaca', ?, ?)
+            VALUES ('freeai', ?, ?)
             ON CONFLICT(key) DO UPDATE SET
               value=excluded.value,
               updated_at=excluded.updated_at
@@ -185,8 +227,223 @@ def set_freecaca_enabled(enabled: bool) -> None:
         con.commit()
 
 
+def free_usage_date(now: float | None = None) -> str:
+    moment = datetime.fromtimestamp(float(now if now is not None else time.time()), tz=WIB)
+    return moment.strftime("%Y-%m-%d")
+
+
+def next_free_reset(now: float | None = None) -> float:
+    moment = datetime.fromtimestamp(float(now if now is not None else time.time()), tz=WIB)
+    tomorrow = (moment + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return tomorrow.timestamp()
+
+
+def _free_used_for_date(con, user_id: int, today: str) -> int:
+    row = con.execute(
+        "SELECT usage_date, prompts_used FROM ai_free_usage WHERE user_id = ?",
+        (int(user_id),),
+    ).fetchone()
+    if not row or row[0] != today:
+        return 0
+    return int(row[1] or 0)
+
+
+def refund_free_prompt(user_id: int, usage_date: str | None = None) -> None:
+    today = usage_date or free_usage_date()
+    with db_session(DB_PATH) as con:
+        con.execute(
+            "UPDATE ai_free_usage SET prompts_used = prompts_used - 1 "
+            "WHERE user_id = ? AND usage_date = ? AND prompts_used > 0",
+            (int(user_id), today),
+        )
+        con.commit()
+
+
+def get_free_usage(user_id: int) -> dict[str, Any]:
+    now = time.time()
+    today = free_usage_date(now)
+    with db_session(DB_PATH) as con:
+        used = _free_used_for_date(con, user_id, today)
+    return {
+        "usage_date": today,
+        "prompts_used": used,
+        "prompts_limit": FREE_CHAT_LIMIT,
+        "prompts_remaining": max(0, FREE_CHAT_LIMIT - used),
+        "resets_at": next_free_reset(now),
+    }
+
+
+def consume_free_prompt(user_id: int) -> bool:
+    now = time.time()
+    today = free_usage_date(now)
+    with db_session(DB_PATH) as con:
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            used = _free_used_for_date(con, user_id, today)
+            if used >= FREE_CHAT_LIMIT:
+                con.execute("ROLLBACK")
+                return False
+            con.execute(
+                """
+                INSERT INTO ai_free_usage (user_id, usage_date, prompts_used, first_used_at, last_used_at)
+                VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                  usage_date = excluded.usage_date,
+                  prompts_used = ?,
+                  first_used_at = CASE
+                    WHEN ai_free_usage.usage_date = excluded.usage_date
+                    THEN ai_free_usage.first_used_at ELSE excluded.first_used_at END,
+                  last_used_at = excluded.last_used_at
+                """,
+                (int(user_id), today, now, now, used + 1),
+            )
+            con.execute("COMMIT")
+            return True
+        except Exception as e:
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.Error as rollback_err:
+                log.debug("Consume free prompt rollback failed: %r", rollback_err)
+            log.warning("Consume free prompt failed | user_id=%s err=%r", user_id, e)
+            return False
+
+
+def _default_pricing() -> dict[str, int]:
+    return {
+        "rate_credit_per_rupiah": RATE_CREDIT_PER_RUPIAH,
+        "rate_input_token": RATE_INPUT_TOKEN,
+        "rate_output_token": RATE_OUTPUT_TOKEN,
+        "custom_min": CUSTOM_MIN_AMOUNT,
+        "custom_max": CUSTOM_MAX_AMOUNT,
+    }
+
+
+def get_pricing(refresh: bool = False) -> dict[str, int]:
+    global _PRICING_CACHE
+    if _PRICING_CACHE is not None and _PRICING_CACHE[0] == DB_PATH and not refresh:
+        return dict(_PRICING_CACHE[1])
+    pricing = _default_pricing()
+    try:
+        with db_session(DB_PATH) as con:
+            rows = con.execute("SELECT key, value FROM ai_pricing").fetchall()
+        for key, value in rows:
+            if key in PRICE_SETTING_KEYS:
+                pricing[key] = int(value)
+    except Exception as e:
+        log.warning("Read AI pricing failed | err=%r", e)
+    _PRICING_CACHE = (DB_PATH, dict(pricing))
+    return pricing
+
+
+def set_pricing(**changes: int) -> dict[str, int]:
+    global _PRICING_CACHE
+    pricing = get_pricing()
+    now = time.time()
+    with db_session(DB_PATH) as con:
+        for key, value in changes.items():
+            if key not in PRICE_SETTING_KEYS or value is None:
+                continue
+            value = int(value)
+            if value <= 0:
+                raise ValueError(f"{key} must be positive.")
+            con.execute(
+                """
+                INSERT INTO ai_pricing (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                  value=excluded.value,
+                  updated_at=excluded.updated_at
+                """,
+                (key, value, now),
+            )
+            pricing[key] = value
+        con.commit()
+    _PRICING_CACHE = (DB_PATH, dict(pricing))
+    return dict(pricing)
+
+
+def _package_settings() -> dict[int, dict[str, int]]:
+    settings: dict[int, dict[str, int]] = {}
+    try:
+        with db_session(DB_PATH) as con:
+            rows = con.execute("SELECT key, value FROM ai_pricing WHERE key LIKE 'pkg_%'").fetchall()
+    except Exception as e:
+        log.warning("Read AI package pricing failed | err=%r", e)
+        rows = []
+    for key, value in rows:
+        parts = str(key).split("_")
+        if len(parts) != 3:
+            continue
+        try:
+            base_key = int(parts[1])
+        except ValueError:
+            continue
+        if base_key not in PRESET_PACKAGES or parts[2] not in ("price", "days", "bonus"):
+            continue
+        settings.setdefault(base_key, {})[parts[2]] = int(value)
+    return settings
+
+
+def preset_packages() -> dict[int, dict[str, int]]:
+    rate = get_pricing()["rate_credit_per_rupiah"]
+    overrides = _package_settings()
+    packages: dict[int, dict[str, int]] = {}
+    for key, pkg in PRESET_PACKAGES.items():
+        override = overrides.get(int(key), {})
+        price = int(override.get("price", key))
+        bonus = int(override.get("bonus", pkg["bonus"]))
+        days = int(override.get("days", pkg["days"]))
+        base = price * rate
+        packages[int(key)] = {
+            "price": price,
+            "base": base,
+            "bonus": bonus,
+            "total": base + bonus,
+            "days": days,
+        }
+    return packages
+
+
+def set_package_setting(key: int, field: str, value: int) -> dict[str, int]:
+    key = int(key)
+    if key not in PRESET_PACKAGES:
+        raise ValueError("Unknown package.")
+    if field not in ("price", "days", "bonus"):
+        raise ValueError("Unknown package field.")
+    value = int(value)
+    if field == "bonus":
+        if value < 0:
+            raise ValueError("Bonus credits cannot be negative.")
+    elif value <= 0:
+        raise ValueError(f"{field} must be positive.")
+    if field == "days" and value > 365:
+        raise ValueError("Package validity cannot exceed 365 days.")
+    with db_session(DB_PATH) as con:
+        con.execute(
+            """
+            INSERT INTO ai_pricing (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+              value=excluded.value,
+              updated_at=excluded.updated_at
+            """,
+            (f"pkg_{key}_{field}", value, time.time()),
+        )
+        con.commit()
+    return preset_packages()[key]
+
+
+def reset_pricing() -> dict[str, int]:
+    global _PRICING_CACHE
+    with db_session(DB_PATH) as con:
+        con.execute("DELETE FROM ai_pricing")
+        con.commit()
+    _PRICING_CACHE = None
+    return get_pricing(refresh=True)
+
+
 def calculate_preset_package(amount: int) -> dict[str, Any] | None:
-    pkg = PRESET_PACKAGES.get(int(amount))
+    pkg = preset_packages().get(int(amount))
     if not pkg:
         return None
     return dict(pkg)
@@ -195,12 +452,15 @@ def calculate_preset_package(amount: int) -> dict[str, Any] | None:
 def calculate_custom_package(amount: int, duration_days: int) -> dict[str, Any]:
     amount = int(amount)
     duration_days = int(duration_days)
-    if not (CUSTOM_MIN_AMOUNT <= amount <= CUSTOM_MAX_AMOUNT):
-        raise ValueError(f"Nominal custom harus antara Rp {CUSTOM_MIN_AMOUNT:,} dan Rp {CUSTOM_MAX_AMOUNT:,}.")
+    pricing = get_pricing()
+    cmin = pricing["custom_min"]
+    cmax = pricing["custom_max"]
+    if not (cmin <= amount <= cmax):
+        raise ValueError(f"Nominal custom harus antara Rp {cmin:,} dan Rp {cmax:,}.")
     if duration_days not in ALLOWED_CUSTOM_DAYS:
         raise ValueError(f"Durasi hari harus salah satu dari: {ALLOWED_CUSTOM_DAYS}.")
 
-    base_credit = amount * RATE_CREDIT_PER_RUPIAH
+    base_credit = amount * pricing["rate_credit_per_rupiah"]
     bonus_credit = 0
     total_credit = base_credit
 
@@ -327,9 +587,8 @@ def fulfill_payment(short_id: str, paid_at: float | None = None) -> bool:
                 ),
             )
             con.execute("COMMIT")
-            log.info("Fulfill Caca invoice PAID | short_id=%s user_id=%s total=%s expires_in=%sdays",
+            log.info("Fulfill AI invoice PAID | short_id=%s user_id=%s total=%s expires_in=%sdays",
                      short_id, inv["user_id"], inv["credit_total"], inv["duration_days"])
-            return True
         except Exception as e:
             try:
                 con.execute("ROLLBACK")
@@ -337,6 +596,14 @@ def fulfill_payment(short_id: str, paid_at: float | None = None) -> bool:
                 log.debug("Fulfill payment rollback failed: %r", rollback_err)
             log.error("Failed to fulfill payment | short_id=%s err=%r", short_id, e)
             raise
+
+    try:
+        from database import premium
+
+        premium.add(int(inv["user_id"]), days=int(inv["duration_days"]))
+    except Exception as pe:
+        log.warning("Premium grant on AI credit failed | user_id=%s err=%r", inv["user_id"], pe)
+    return True
 
 
 def get_user_balance(user_id: int) -> dict[str, Any]:
@@ -586,7 +853,8 @@ def settle_usage(
 
     cost_credits = 0
     if is_billed:
-        cost_credits = (prompt_tokens * RATE_INPUT_TOKEN) + (completion_tokens * RATE_OUTPUT_TOKEN)
+        pricing = get_pricing()
+        cost_credits = (prompt_tokens * pricing["rate_input_token"]) + (completion_tokens * pricing["rate_output_token"])
 
     with db_session(DB_PATH) as con:
         con.row_factory = sqlite3.Row
@@ -737,7 +1005,7 @@ def get_admin_overview() -> dict[str, Any]:
             "total_credits_used": int(row_lots[1] or 0),
             "total_tokens_consumed": int(row_usage[2] or 0),
             "total_billed_credits": int(row_usage[3] or 0),
-            "freecaca_enabled": is_freecaca_enabled(),
+            "freeai_enabled": is_freeai_enabled(),
         }
 
 

@@ -10,8 +10,11 @@ _TMP_DIR = tempfile.mkdtemp(prefix="caca_bill_test_")
 os.environ.setdefault("CACA_BILLING_TEST_DIR", _TMP_DIR)
 
 from database import caca_billing_db as bill
+from database import premium
 
 bill.DB_PATH = os.path.join(_TMP_DIR, "test_billing.sqlite3")
+premium.CACA_DB_PATH = os.path.join(_TMP_DIR, "test_premium.sqlite3")
+premium.init_premium_db()
 bill._FREECACA_CACHE = None
 bill.init_db()
 
@@ -38,10 +41,12 @@ def section(title: str):
 def fresh_db():
     with bill.db_session(bill.DB_PATH) as con:
         for table in ("caca_invoices", "caca_credit_lots", "caca_reservations",
-                      "caca_usage_logs", "caca_audit_logs", "caca_settings"):
+                      "caca_usage_logs", "caca_audit_logs", "caca_settings",
+                      "ai_free_usage", "ai_pricing"):
             con.execute(f"DELETE FROM {table}")
         con.commit()
     bill._FREECACA_CACHE = None
+    bill._PRICING_CACHE = None
 
 
 def make_paid_invoice(user_id: int, amount: int, base: int, bonus: int, total: int, days: int) -> str:
@@ -115,7 +120,7 @@ check("preset DOES get bonus (Rp5000)", bill.calculate_preset_package(5000)["bon
 
 
 section("Amount text parsing (UI validator)")
-from handlers.caca.caca_billing import parse_custom_amount
+from handlers.ai.billing import parse_custom_amount
 
 check("parse '7000'", parse_custom_amount("7000") == 7000)
 check("parse '7.000'", parse_custom_amount("7.000") == 7000)
@@ -455,13 +460,13 @@ with bill.db_session(bill.DB_PATH) as con:
 check("streaming: exactly one usage log row", n == 1, str(n))
 
 
-section("/freecaca toggle")
+section("/freeai toggle")
 fresh_db()
-check("freecaca defaults to disabled", bill.is_freecaca_enabled() is False)
-bill.set_freecaca_enabled(True)
-check("freecaca enable persists", bill.is_freecaca_enabled() is True)
+check("freeai defaults to disabled", bill.is_freeai_enabled() is False)
+bill.set_freeai_enabled(True)
+check("freeai enable persists", bill.is_freeai_enabled() is True)
 bill._FREECACA_CACHE = None
-check("freecaca self-heals cache from DB", bill.is_freecaca_enabled() is True)
+check("freeai self-heals cache from DB", bill.is_freeai_enabled() is True)
 
 uid = 999
 now = time.time()
@@ -472,22 +477,22 @@ bill.save_invoice(
     duration_days=7, is_custom=True, created_at=now, deadline=now + 300,
 )
 bill.fulfill_payment(sid, paid_at=now)
-bill.set_freecaca_enabled(False)
+bill.set_freeai_enabled(False)
 bill._FREECACA_CACHE = None
 bal = bill.get_user_balance(uid)
-check("disable freecaca does NOT delete lots", bal["available_credits"] == 30000,
+check("disable freeai does NOT delete lots", bal["available_credits"] == 30000,
       str(bal["available_credits"]))
-check("freecaca disabled after disable", bill.is_freecaca_enabled() is False)
+check("freeai disabled after disable", bill.is_freeai_enabled() is False)
 
 
 section("Balance & package display states")
-from handlers.caca.caca_billing import _packages_text, _balance_text
+from handlers.ai.billing import _packages_text, _balance_text
 from utils.config import OWNER_ID
 
 test_owner = sorted(OWNER_ID)[0]
 test_user = 99912345
 
-bill.set_freecaca_enabled(False)
+bill.set_freeai_enabled(False)
 txt = _packages_text(test_owner)
 check("packages: owner gets owner note (not 'FREE for everyone')",
       "OWNER" in txt and "FREE for everyone" not in txt, txt)
@@ -499,14 +504,14 @@ txt = _packages_text(test_user)
 check("packages: plain user gets no free/owner note",
       "FREE for everyone" not in txt and "OWNER" not in txt, txt)
 bal = _balance_text(test_user)
-check("balance: plain user shows 0 credits", "Available:</b> <code>0</code>" in bal)
+check("balance: plain user shows 0 credits & free tier", "<code>0</code>" in bal and "FREE TIER" in bal, bal)
 
-bill.set_freecaca_enabled(True)
+bill.set_freeai_enabled(True)
 txt = _packages_text(test_user)
-check("packages: freecaca ON shows 'FREE for everyone'", "FREE for everyone" in txt)
+check("packages: freeai ON shows 'FREE for everyone'", "FREE for everyone" in txt)
 bal = _balance_text(test_user)
-check("balance: freecaca ON shows free access active", "FREE ACCESS — ACTIVE" in bal)
-bill.set_freecaca_enabled(False)
+check("balance: freeai ON shows free access active", "FREE ACCESS — ACTIVE" in bal)
+bill.set_freeai_enabled(False)
 
 
 section("Invoice ownership")
@@ -557,6 +562,154 @@ except Exception as e:
     check("/buypremium handler intact", False, repr(e))
 
 
+
+section("Unified AI free tier + Premium unlock + Rich UI")
+import asyncio
+from handlers.ai import credits as ai_credits
+from handlers.ai.billing import _packages_rich, _balance_rich, _invoice_rich, _success_rich
+
+fresh_db()
+premium.CACA_DB_PATH = os.path.join(_TMP_DIR, "test_premium2.sqlite3")
+premium.init_premium_db()
+
+check("free tier daily limit is 10", bill.FREE_CHAT_LIMIT == 10, str(bill.FREE_CHAT_LIMIT))
+
+trial_uid = 777001
+async def run_trial():
+    turns = []
+    for _ in range(bill.FREE_CHAT_LIMIT):
+        t = await ai_credits.begin_turn(trial_uid)
+        turns.append(t)
+    denied = await ai_credits.begin_turn(trial_uid)
+    return turns, denied
+
+turns, denied = asyncio.run(run_trial())
+check("free tier grants exactly 10 chats",
+      len(turns) == 10 and all(t.allowed and not t.billed and t.access == ai_credits.ACCESS_FREE_TIER for t in turns))
+check("free tier blocks the 11th chat",
+      denied.denied and denied.access == ai_credits.ACCESS_DENIED)
+bal_exhausted = _balance_text(trial_uid)
+check("balance after free tier shows NO ACTIVE ACCESS",
+      "NO ACTIVE ACCESS" in bal_exhausted and "0/10" in bal_exhausted, bal_exhausted)
+
+make_paid_invoice(trial_uid, 10000, 1000000, 50000, 1050000, 14)
+check("AI credit purchase unlocks Premium", premium.is_premium(trial_uid) is True)
+exp = premium.premium_expiry(trial_uid)
+check("Premium expiry matches 14 days", exp is not None and 13 * 86400 < (exp - time.time()) <= 14 * 86400 + 5, str(exp))
+
+paid_turn = asyncio.run(ai_credits.begin_turn(trial_uid))
+check("paid user uses credit reservation, not free tier",
+      paid_turn.allowed and paid_turn.billed and paid_turn.access == ai_credits.ACCESS_CREDIT)
+asyncio.run(ai_credits.settle_turn(paid_turn, chat_id=trial_uid, usage={"prompt_tokens": 500, "completion_tokens": 100}, model="deepseek-v4-flash"))
+after_paid = bill.get_user_balance(trial_uid)
+check("unified settle deducted 500 + 2*100 = 700",
+      after_paid["available_credits"] == 1050000 - 700, str(after_paid["available_credits"]))
+
+pkg_rich, pkg_plain = _packages_rich(trial_uid)
+bal_rich, bal_plain = _balance_rich(trial_uid)
+check("packages renders rich table", "<h1>" in pkg_rich and "<table" in pkg_rich)
+check("balance renders rich tables + tg-time", "<h1>" in bal_rich and "<tg-time" in bal_rich)
+
+inv_row = bill.get_invoice(make_paid_invoice(trial_uid, 3000, 300000, 0, 300000, 7))
+check("invoice stores credit + premium validity", inv_row["duration_days"] == 7 and inv_row["credit_total"] == 300000)
+inv_rich, inv_plain = _invoice_rich(inv_row, "PENDING", time.time())
+check("invoice rich has total to pay row", "Total to Pay" in inv_rich and "Rp 3.000" in inv_rich)
+check("invoice plain keeps fallback fields", "QRIS ID" in inv_plain and "Total to pay" in inv_plain)
+ok_rich, ok_plain = _success_rich(inv_row, time.time() + 7 * 86400)
+check("success rich announces Premium unlock", "Premium Unlocked" in ok_rich and "7 days" in ok_rich)
+check("success plain announces credit + premium", "Credit added" in ok_plain and "Premium" in ok_plain)
+
+section("Live AI pricing (/aiprice)")
+from handlers.ai.billing import (
+    _aiprice_overview_rich,
+    _aiprice_slot_rich,
+    _parse_price_num,
+    _resolve_pkg_key,
+)
+
+bill.reset_pricing()
+base = bill.preset_packages()
+check("default 3k slot = 300.000 credit / 7d",
+      base[3000]["price"] == 3000 and base[3000]["total"] == 300000 and base[3000]["days"] == 7, str(base[3000]))
+
+updated = bill.set_package_setting(3000, "price", 4000)
+check("price edit re-prices base credit", updated["price"] == 4000 and updated["base"] == 400000, str(updated))
+check("price edit keeps bonus + days", updated["bonus"] == 0 and updated["days"] == 7, str(updated))
+
+bill.set_package_setting(5000, "days", 12)
+bill.set_package_setting(5000, "bonus", 25000)
+slot = bill.preset_packages()[5000]
+check("days + bonus edit applies", slot["days"] == 12 and slot["bonus"] == 25000 and slot["total"] == 525000, str(slot))
+
+check("callback key stays the package key after price change",
+      bill.calculate_preset_package(3000)["price"] == 4000)
+
+bill.set_pricing(rate_credit_per_rupiah=200)
+check("rate edit doubles credits for every slot",
+      bill.preset_packages()[3000]["base"] == 800000, str(bill.preset_packages()[3000]))
+check("custom package uses live rate",
+      bill.calculate_custom_package(3000, 7)["total"] == 600000)
+
+bill.set_pricing(custom_min=5000, custom_max=50000)
+try:
+    bill.calculate_custom_package(3000, 7)
+    check("custom bounds enforce new minimum", False, "(accepted)")
+except ValueError:
+    check("custom bounds enforce new minimum", True)
+
+for bad in (0, -1):
+    try:
+        bill.set_package_setting(3000, "price", bad)
+        check(f"price rejects {bad}", False, "(accepted)")
+    except ValueError:
+        check(f"price rejects {bad}", True)
+try:
+    bill.set_package_setting(3000, "days", 400)
+    check("days rejects > 365", False, "(accepted)")
+except ValueError:
+    check("days rejects > 365", True)
+
+check("bonus may be zeroed", bill.set_package_setting(10000, "bonus", 0)["bonus"] == 0)
+check("amount parser handles k/rb/jt",
+      _parse_price_num("20k") == 20000 and _parse_price_num("20rb") == 20000
+      and _parse_price_num("Rp 20.000") == 20000 and _parse_price_num("1jt") == 1000000)
+check("slot aliases resolve", _resolve_pkg_key("3k") == 3000 and _resolve_pkg_key("2") == 5000)
+
+ov_rich, ov_plain = _aiprice_overview_rich()
+check("pricing panel renders rich table", "<h1>" in ov_rich and "Preset Packages" in ov_rich)
+check("pricing panel plain lists slots", "3k" in ov_plain and "Rp 4.000" in ov_plain, ov_plain)
+slot_rich, slot_plain = _aiprice_slot_rich(3000)
+check("slot panel shows edit commands", "/aiprice 3k" in slot_rich and "/aiprice 3k" in slot_plain)
+
+section("Free tier resets at 00:00 WIB")
+fresh_db()
+reset_uid = 777002
+today = bill.free_usage_date()
+yesterday = bill.free_usage_date(time.time() - 86400)
+for _ in range(10):
+    bill.consume_free_prompt(reset_uid)
+check("10 chats consumed today", bill.get_free_usage(reset_uid)["prompts_remaining"] == 0)
+check("11th chat refused same day", bill.consume_free_prompt(reset_uid) is False)
+with bill.db_session(bill.DB_PATH) as con:
+    con.execute("UPDATE ai_free_usage SET usage_date = ? WHERE user_id = ?", (yesterday, reset_uid))
+    con.commit()
+check("new WIB day resets quota to 10",
+      bill.get_free_usage(reset_uid)["prompts_remaining"] == 10)
+check("consume works again after reset", bill.consume_free_prompt(reset_uid) is True)
+check("usage recorded on today's date",
+      bill.get_free_usage(reset_uid)["usage_date"] == today)
+check("resets_at is next WIB midnight",
+      0 < bill.next_free_reset() - time.time() <= 86400,
+      str(bill.next_free_reset() - time.time()))
+bill.refund_free_prompt(reset_uid, today)
+check("refund targets the turn's own date", bill.get_free_usage(reset_uid)["prompts_used"] == 0)
+bill.refund_free_prompt(reset_uid, yesterday)
+check("refund ignores a stale date", bill.get_free_usage(reset_uid)["prompts_used"] == 0)
+
+bill.reset_pricing()
+check("reset restores defaults",
+      bill.preset_packages()[3000]["price"] == 3000
+      and bill.get_pricing()["rate_credit_per_rupiah"] == 100)
 print("\n" + "=" * 60)
 print(f"RESULT: {PASS} passed, {FAIL} failed")
 if FAILURES:

@@ -8,6 +8,8 @@ from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 
+from handlers.ai import credits as ai_credits
+from handlers.ai.billing import reply_no_credit as ai_reply_no_credit
 from handlers.join import require_join_or_block
 from rag.loader import load_chunked_docs
 from rag.retriever import retrieve_context
@@ -265,7 +267,7 @@ async def _build_messages(history: list, prompt: str) -> list[dict]:
     return messages
 
 
-async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prompt: str, messages: list[dict]):
+async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prompt: str, messages: list[dict]) -> dict:
     from utils.rich_stream import stream_to_draft
 
     bot = context.bot
@@ -277,10 +279,11 @@ async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prom
         app.bot_data[stop_key] = gen_stop
 
     sources: list = []
+    usage: dict = {}
 
     async def gen():
         got = False
-        async for chunk in llm.chat_stream(messages, sources_out=sources):
+        async for chunk in llm.chat_stream(messages, sources_out=sources, usage_out=usage):
             if chunk:
                 got = True
                 yield chunk
@@ -306,7 +309,7 @@ async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prom
             last_id = await _send_chunks(bot, msg, chunks, as_html=as_html, sources=sources)
             history.append({"user": prompt, "ai": stored})
             await ai_memory.set_history(user_id, history, last_id, msg.chat_id)
-            return
+            return usage
 
         chunks, as_html, stored = _final_parts(raw)
         if not stored:
@@ -320,7 +323,7 @@ async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prom
             stop = asyncio.Event()
             typing = asyncio.create_task(_typing_loop(bot, msg.chat_id, stop, None))
             try:
-                raw2 = await llm.chat(messages, sources_out=sources)
+                raw2 = await llm.chat(messages, sources_out=sources, usage_out=usage)
                 chunks, as_html, stored = _final_parts(raw2)
                 if not stored:
                     stored = "Model did not provide an answer."
@@ -336,6 +339,7 @@ async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prom
     finally:
         if app:
             app.bot_data.pop(stop_key, None)
+    return usage
 
 
 async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -352,6 +356,8 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     fresh_session = False
     stop = None
     typing = None
+    turn = None
+    usage: dict = {}
 
     if msg.text and msg.text.startswith("/ask"):
         prompt = " ".join(context.args).strip() if context.args else ""
@@ -387,6 +393,10 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not prompt:
         return
 
+    turn = await ai_credits.begin_turn(user_id)
+    if turn.denied:
+        return await ai_reply_no_credit(context, msg, source="ask")
+
     try:
         is_forum = getattr(msg.chat, "is_forum", False)
         thread_id = msg.message_thread_id if is_forum else None
@@ -395,7 +405,11 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         is_dm = getattr(msg.chat, "type", None) == "private" or msg.chat_id > 0
         if is_dm:
-            await _ask_stream_dm(update, context, msg, user_id, history, prompt, messages)
+            usage = await _ask_stream_dm(update, context, msg, user_id, history, prompt, messages)
+            await ai_credits.settle_turn(
+                turn, chat_id=msg.chat_id, usage=usage, model=llm.ASK_MODEL, messages=messages
+            )
+            turn = None
             return
 
         stop = asyncio.Event()
@@ -424,10 +438,11 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 max_tokens=llm.ASK_MAX_TOKENS,
                 timeout_sec=llm.ASK_TIMEOUT,
                 prompt=prompt,
+                usage_collector=usage,
             )
         sources: list = []
         if not raw:
-            raw = await llm.chat(messages, sources_out=sources)
+            raw = await llm.chat(messages, sources_out=sources, usage_out=usage)
         chunks, as_html, stored = _final_parts(raw)
         if not stored:
             stored = "Model did not provide an answer."
@@ -437,7 +452,12 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if last_sent_id:
             history.append({"user": prompt, "ai": stored})
             await ai_memory.set_history(user_id, history, last_sent_id, msg.chat_id)
+        await ai_credits.settle_turn(
+            turn, chat_id=msg.chat_id, usage=usage, model=llm.ASK_MODEL, messages=messages
+        )
+        turn = None
     except Exception as e:
+        await ai_credits.release_turn(turn)
         await _stop_typing_task(stop, typing)
         log.warning("/ask failed | user_id=%s err=%r", user_id, e)
         await _reply_thread(context.bot, msg, f"Error: {html.escape(str(e))}", parse_mode="HTML")

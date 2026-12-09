@@ -11,7 +11,8 @@ WIB = timezone(timedelta(hours=7))
 
 PRODUCT_NAMES = {
     "premium": "Premium Membership",
-    "caca": "Caca Chat Credits",
+    "ai": "AI Chat Credits + Premium",
+    "caca": "AI Chat Credits + Premium",
     "vps": "AWS VPS Instance",
     "unblacklist": "Blacklist Removal",
 }

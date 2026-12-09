@@ -87,15 +87,18 @@ from handlers.asupan import (
     autodel_cmd,
 )
 
+from handlers.ai import (
+    addcredit_cmd,
+    aiadmin_cmd,
+    aiprice_cmd,
+    aisaldo_cmd,
+    aitopup_cmd,
+    freeai_cmd,
+)
 from handlers.caca import (
     cacaa_cmd,
     caca_cmd,
     mode_cmd,
-    cacatopup_cmd,
-    cacasaldo_cmd,
-    freecaca_cmd,
-    cacaadmin_cmd,
-    addcredit_cmd,
 )
 
 from handlers.moderation import (
@@ -135,11 +138,12 @@ COMMAND_HANDLERS = [
     ("broadcast", broadcast_cmd, False),
     ("buypremium", buypremium_cmd, False),
     ("rmblacklistme", rmblacklistme_cmd, False),
-    ("buycaca", cacatopup_cmd, False),
+    ("buyai", aitopup_cmd, False),
     ("caca", caca_cmd, False),
-    ("cacaadmin", cacaadmin_cmd, False),
-    ("cacasaldo", cacasaldo_cmd, False),
-    ("cacatopup", cacatopup_cmd, False),
+    ("aiadmin", aiadmin_cmd, False),
+    ("aiprice", aiprice_cmd, False),
+    ("aisaldo", aisaldo_cmd, False),
+    ("aitopup", aitopup_cmd, False),
     ("cacaa", cacaa_cmd, False),
     ("cookies", cookies_cmd, False),
     ("demote", demote_cmd, False),
@@ -151,7 +155,7 @@ COMMAND_HANDLERS = [
     ("anichin", anichin_cmd, False),
     ("fasttelethon", fasttelethon_cmd, False),
     ("firmware", firmware_cmd, False),
-    ("freecaca", freecaca_cmd, False),
+    ("freeai", freeai_cmd, False),
     ("getsticker", getsticker_cmd, False),
     ("groq", groq_query, False),
     ("groups", groups_cmd, False),

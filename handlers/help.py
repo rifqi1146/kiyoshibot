@@ -169,9 +169,11 @@ HELP_TEXT = {
         "- `/caca <text>`: Chat with Caca roleplay companion\n"
         "- `/mode`: View current active persona\n"
         "- `/mode <name>`: Switch persona (default, bokep, sarkas, toxic, yandere, cabul, masokis, slave, loli)\n"
-        "- `/cacatopup`: Top up Caca AI credits via dynamic QRIS\n"
-        "- `/buycaca`: Same as `/cacatopup`\n"
-        "- `/cacasaldo`: Check active credit balance and expiry dates"
+        "\n"
+        "**AI Credits (shared by /ask & /caca)**\n"
+        "- `/aitopup`: Buy AI credits via dynamic QRIS (also unlocks Premium)\n"
+        "- `/buyai`: Same as `/aitopup`\n"
+        "- `/aisaldo`: Check AI credit balance, daily free tier quota, and Premium status"
     ),
 
     "games": (

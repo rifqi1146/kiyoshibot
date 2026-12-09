@@ -53,8 +53,8 @@ spawns a local `telegram-bot-api` server, and the bot itself (`bot.py`).
 | `/caca` | Persona chat engine ("Caca"): 8 modes (`/mode`), vision for photos and stickers, auto web search, token-billed credits, and AI moderation tools in groups |
 | `/aitext` | Detects AI-generated text |
 | `/aidetect` | Detects AI-generated images |
-| `/cacatopup` / `/buycaca` | Buy Caca credits via QRIS (presets or custom amount) |
-| `/cacasaldo` | Show credit balance per lot with expiry dates |
+| `/aitopup` / `/buyai` | Buy AI credits via QRIS (presets or custom amount, also grants Premium) |
+| `/aisaldo` | Show AI credits, daily free tier quota, and Premium status |
 | `/gsearch <query>` | Google Programmable Search with pagination |
 | `/anime <query>` | Anime search |
 | `/quoteanime` | Random anime quote |
@@ -130,11 +130,14 @@ firewall security groups, and a full owner panel:
 In a group, `/vps` and `/myvps` reply with a deep link to the private chat
 instead of opening the storefront publicly.
 
-### Caca Credit Billing
+### Unified AI Credit Billing
 
-`/cacatopup`, `/buycaca`, `/cacasaldo` sell chat credits through QRIS with a
-multi-lot FEFO ledger, per-token settlement, and expiry. `/freecaca`,
-`/cacaadmin`, `/addcredit` are owner controls.
+`/aitopup`, `/buyai`, `/aisaldo` sell shared AI credits for `/ask` and `/caca`
+through QRIS with a multi-lot FEFO ledger, per-token settlement, expiry, and a
+daily free tier quota (`AI_FREE_CHAT_LIMIT`, 10 chats/day, hard cap 10, resetting at
+00:00 WIB). Every top-up also
+grants Premium for the purchased duration. `/freeai`, `/aiadmin`, `/addcredit`
+are owner controls.
 
 ### Moderation & Group Admin
 
@@ -192,7 +195,7 @@ captcha-backed web verification for new members.
 | `/addsudo`, `/rmsudo`, `/sudolist` | Sudo tier management |
 | `/premium` | Grant, revoke, and list premium users |
 | `/blacklist` | Global user and group blacklist |
-| `/freecaca`, `/cacaadmin`, `/addcredit` | Caca access and credit administration |
+| `/freeai`, `/aiadmin`, `/aiprice`, `/addcredit` | AI access, pricing, and credit administration |
 | `/setsearch` | `/ask` search engine and depth tuning |
 
 These are documented only in `/helpowner` and are intentionally excluded from
@@ -274,7 +277,7 @@ the download layer imports the UI layer.
   TTL and a hard size cap with a purge path, so the process does not leak over
   weeks of uptime.
 - **Self-healing caches after `/reload`.** `importlib.reload()` resets all
-  module-level variables. Premium, persona mode, `/freecaca`, and blacklist
+  module-level variables. Premium, persona mode, `/freeai`, and blacklist
   caches re-read SQLite when they find themselves empty instead of assuming
   "nothing configured".
 - **Local Bot API probe.** `bot.py` probes port 8081 with a 1-second TCP
@@ -487,7 +490,8 @@ connection timeout. Connections without `busy_timeout` raise
 | `caca_prompt.py` | Owner-authored persona prompts (`default`, `bokep`, `toxic`, `sarkas`, `loli`, `yandere`, `cabul`, `masokis`). **Do not edit.** |
 | `caca_mode.py` | `/mode` persona switcher with credit-based gating. |
 | `caca_group.py` | `/cacaa` per-group controls. |
-| `caca_billing.py` | `/cacatopup`, `/buycaca`, `/cacasaldo`, `/freecaca`, `/cacaadmin`, and `/addcredit`. |
+| `ai/billing.py` | `/aitopup`, `/buyai`, `/aisaldo`, `/freeai`, `/aiadmin`, `/aiprice`, and `/addcredit` (Rich Message UI, QRIS lifecycle, live pricing editor). |
+| `ai/credits.py` | Shared turn gate: owner/free-AI bypass, credit reservation, daily free tier chats, settlement. |
 
 ### `handlers/ask/` — `/ask`
 
@@ -680,7 +684,7 @@ Two rules follow from this and must be preserved:
    `nhdetail_` / `nhread_` / `nhnav_` / `maiddet_` / `maidread_` /
    `maidnav_` / `pdfdex_` / `pdfmaid_` / `pdfnh_` / `close_manga` /
    `ignore`, `dlengine:`, `lq:`, `bq:`, `nk:`, `pw:`, `cx:`, `sm:`, `dk:`,
-  `mb:`, `ac:`, `fw:`, `vmethod:`, `cacabill:`, `cacaprov:`, `askprov:`,
+  `mb:`, `ac:`, `fw:`, `vmethod:`, `aibill:`, `cacaprov:`, `askprov:`,
   `vps:`, `vpsown:`, `vpsacc:`, `fwr:`.
 
 ### Ownership guard ordering
@@ -942,7 +946,7 @@ changes expiry only, never credit count.
   token usage reported by the provider, with a ~4-chars-per-token estimate as
   fallback.
 
-Owner bypass (`OWNER_ID`) and `/freecaca on` are separate code paths with
+Owner bypass (`OWNER_ID`) and `/freeai enable` are separate code paths with
 separate UI labels. Neither touches the lot table, and the balance screen never
 shows "0 credits" to a user who actually has access.
 
@@ -1078,7 +1082,7 @@ Every selling flow issues a dynamic **Kiyoshi Payment** QRIS.
 |:--|:--|:--|:--|
 | Premium | `/buypremium` | `data/payments.sqlite3` | Premium membership at `PREMIUM_PRICE` |
 | Blacklist removal | `/rmblacklistme` | `data/payments.sqlite3` | Removes an active user blacklist at `RM_BLACKLIST_PRICE` |
-| Caca credits | `/cacatopup`, `/buycaca` | `data/caca_billing.sqlite3` | Chat credits in preset or custom packages |
+| AI credits | `/aitopup`, `/buyai` | `data/caca_billing.sqlite3` | Shared `/ask` & `/caca` credits + Premium for validity |
 | VPS | `/vps` | `data/vps.sqlite3` | EC2 instances |
 
 Each flow renders the QR locally from the returned `qrString` with the `qrcode`
@@ -1164,7 +1168,7 @@ the bare plan price and persists the returned `uniqueAmount` as the invoice
 amount and `feeAmount` as the fee.
 
 This applies to **all three** flows: `/buypremium` sends `PREMIUM_PRICE`,
-`/cacatopup` sends the package price, and `/vps` sends `_price_for(tier, days)`.
+`/aitopup` sends the package price, and `/vps` sends `_price_for(tier, days)`.
 Invoices print the split explicitly — `Plan price`, `Admin fee`, `Total to pay`
 — using the values the gateway returned, so the surcharge is never a surprise.
 
@@ -1181,7 +1185,7 @@ the only live path.
 owner  (BOT_OWNER_ID)          implicit premium; sole access to /premium, /backup,
                                /restore, /autobackup, /broadcast, /addsudo,
                                /rmsudo, /cookies, /reload, /restart, /update,
-                               /stats, /helpowner, /vpsadmin, /cacatopup admin
+                               /stats, /helpowner, /vpsadmin, /aiadmin
   ↓
 sudo   (data/sudouser.sqlite3) bypasses admin-or-owner checks in moderation;
                                no owner-only commands

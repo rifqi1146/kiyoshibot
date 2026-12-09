@@ -25,7 +25,7 @@ from handlers.anichin import anichin_callback
 from handlers.firmware import firmware_callback
 from handlers.blacklist import blacklist_callback_gate
 from handlers.welcome import verify_method_callback
-from handlers.caca import cacabill_callback
+from handlers.ai import aibill_callback, aiprice_callback
 from handlers.vps import (
     account_callback,
     firewall_callback,
@@ -69,7 +69,8 @@ def register_callbacks(app):
     app.add_handler(CallbackQueryHandler(anichin_callback, pattern=r"^ac:"))
     app.add_handler(CallbackQueryHandler(firmware_callback, pattern=r"^fw:"))
     app.add_handler(CallbackQueryHandler(verify_method_callback, pattern=r"^vmethod:"))
-    app.add_handler(CallbackQueryHandler(cacabill_callback, pattern=r"^cacabill:"))
+    app.add_handler(CallbackQueryHandler(aibill_callback, pattern=r"^aibill:"))
+    app.add_handler(CallbackQueryHandler(aiprice_callback, pattern=r"^aiprice:"))
     app.add_handler(CallbackQueryHandler(vps_callback, pattern=r"^vps:"))
     app.add_handler(
         CallbackQueryHandler(

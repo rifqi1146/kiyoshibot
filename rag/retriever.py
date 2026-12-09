@@ -45,6 +45,8 @@ BOT_INTENT_KEYWORDS = {
     "demote", "untag", "unverified",
     "nsfw", "spoiler", "autodl", "autodel", "asupann", "cacaa", "silent",
     "caca", "mode", "persona", "ask", "groq", "gemini", "ai",
+    "credit", "credits", "kredit", "saldo", "topup", "top", "up",
+    "aitopup", "buyai", "aisaldo", "aiadmin", "addcredit", "freeai", "free", "trial",
     "quotly", "quote", "sticker", "stiker", "kang", "getsticker",
     "music", "lagu", "mp3", "anime", "drakor", "drakorid", "moviebox", "film",
     "anichin", "donghua", "manga", "manhwa", "mangadex", "maid", "nhentai",

@@ -31,12 +31,13 @@ HELPOWNER_TEXT = {
         "> `/ask` and Caca both run on Shiteru (`deepseek-v4-flash`)."
     ),
     "caca": (
-        "### Caca AI Settings\n\n"
-        "- `/freecaca` — Toggle global free Caca access\n"
-        "- `/cacaadmin` — View billing overview and grant credits\n"
-        "- `/addcredit` — Add credits to user (reply or @user/id)\n"
+        "### AI & Caca Settings\n\n"
+        "- `/freeai` — Toggle global free AI access for `/ask` and `/caca`\n"
+        "- `/aiadmin` — View AI billing overview and grant credits\n"
+        "- `/aiprice` — Live editor for AI package prices, days, bonus credits, token rates, custom bounds\n"
+        "- `/addcredit` — Add AI credits to user (reply or @user/id)\n"
         "- `/cacaa` — Manage Caca in groups (enable, disable, status, list)\n\n"
-        "> Manages Caca moderation tools and credit billing."
+        "> Manages Caca moderation tools and unified AI credit billing."
     ),
     "access": (
         "### Access & Permissions\n\n"

@@ -53,6 +53,8 @@ BOT_COMMANDS = [
     ("premiumbenefit", "List premium features and commands"),
     ("manga", "Read manga"),
     ("ask", "Ask AI"),
+    ("aitopup", "Buy AI credits (also unlocks Premium)"),
+    ("aisaldo", "AI credits, daily free tier & Premium status"),
     ("music", "Search music"),
     ("nekopoi", "Browse, search & download from Nekopoi"),
     ("simontok", "Browse, search & download from Simontok"),

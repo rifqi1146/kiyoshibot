@@ -15,14 +15,13 @@ def _mode_allowed(user_id: int) -> bool:
     if int(user_id) in OWNER_ID:
         return True
     try:
-        if caca_billing_db.is_freecaca_enabled():
+        if caca_billing_db.is_freeai_enabled():
             return True
+        if caca_billing_db.has_active_credit(user_id, min_credits=1):
+            return True
+        return caca_billing_db.get_free_usage(user_id)["prompts_remaining"] > 0
     except Exception as e:
-        logger.warning("freecaca check failed in /mode | err=%r", e)
-    try:
-        return caca_billing_db.has_active_credit(user_id, min_credits=1)
-    except Exception as e:
-        logger.warning("Credit check failed in /mode | err=%r", e)
+        logger.warning("AI access check failed in /mode | err=%r", e)
         return False
 
 
@@ -35,7 +34,7 @@ async def mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _mode_allowed(user_id):
         return await msg.reply_text(
             "Hai sayang... buat ganti persona, kamu perlu credit Caca yang masih aktif dulu ya \U0001f97a\n\n"
-            "Top up pakai /cacatopup, atau cek saldo dengan /cacasaldo."
+            "Top up pakai /aitopup, atau cek status dengan /aisaldo."
         )
     if not context.args:
         cur = caca_db.get_mode(user_id)

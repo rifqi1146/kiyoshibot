@@ -5,7 +5,7 @@ from handlers.blacklist import blacklist_message_gate
 from handlers.caca import caca_cmd
 from handlers.vps.account_cmd import account_input_handler
 from handlers.vps.firewall import firewall_input_handler
-from handlers.caca.caca_billing import cacabill_text_handler
+from handlers.ai.billing import aibill_text_handler
 from handlers.collector import collect_chat
 from handlers.delete import reply_del_handler
 from handlers.dl.router import auto_dl_detect
@@ -114,7 +114,7 @@ def register_messages(app):
         group=-100,
     )
     app.add_handler(
-        MessageHandler(filters.TEXT | filters.CAPTION, cacabill_text_handler),
+        MessageHandler(filters.TEXT | filters.CAPTION, aibill_text_handler),
         group=-96,
     )
     app.add_handler(
