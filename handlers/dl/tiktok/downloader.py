@@ -633,6 +633,155 @@ async def _download_direct_slideshow_video(media: dict, bot, chat_id, status_msg
         _safe_remove_file(audio_path, "slideshow audio")
 
 
+def _render_live_clips(clip_paths: list[str], audio_path: str | None, out_path: str):
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg not found")
+    if not clip_paths:
+        raise RuntimeError("No live clips to render")
+
+    if len(clip_paths) == 1:
+        cmd = ["ffmpeg", "-y", "-i", clip_paths[0]]
+        if audio_path:
+            cmd.extend(["-i", audio_path])
+        cmd.extend([
+            "-vf",
+            f"scale={TIKTOK_SLIDESHOW_WIDTH}:{TIKTOK_SLIDESHOW_HEIGHT}:force_original_aspect_ratio=decrease,"
+            f"pad={TIKTOK_SLIDESHOW_WIDTH}:{TIKTOK_SLIDESHOW_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
+            f"fps={TIKTOK_SLIDESHOW_FPS},format=yuv420p,setsar=1",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart",
+        ])
+        if audio_path:
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "128k", "-shortest"])
+        cmd.append(out_path)
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=300)
+        if result.returncode != 0:
+            raise RuntimeError(f"ffmpeg live clip render failed: {result.stderr[-1500:]}")
+        return
+
+    inputs = []
+    filters = []
+    labels = []
+    for i, path in enumerate(clip_paths):
+        inputs.extend(["-i", path])
+        filters.append(
+            f"[{i}:v]"
+            f"scale={TIKTOK_SLIDESHOW_WIDTH}:{TIKTOK_SLIDESHOW_HEIGHT}:force_original_aspect_ratio=decrease,"
+            f"pad={TIKTOK_SLIDESHOW_WIDTH}:{TIKTOK_SLIDESHOW_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
+            f"fps={TIKTOK_SLIDESHOW_FPS},format=yuv420p,setsar=1"
+            f"[v{i}]"
+        )
+        labels.append(f"[v{i}]")
+
+    audio_index = len(clip_paths)
+    if audio_path:
+        inputs.extend(["-i", audio_path])
+
+    joined = "".join(labels) + f"concat=n={len(labels)}:v=1:a=0[vout]"
+    filters.append(joined)
+
+    cmd = [
+        "ffmpeg", "-y",
+        *inputs,
+        "-filter_complex", ";".join(filters),
+        "-map", "[vout]",
+    ]
+    if audio_path:
+        cmd.extend(["-map", f"{audio_index}:a:0", "-c:a", "aac", "-b:a", "128k", "-shortest"])
+    cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart", out_path])
+
+    result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=600)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg live clip concat failed: {result.stderr[-1500:]}")
+
+    if not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+        raise RuntimeError("Live clip render output is empty")
+
+
+async def _download_live_clips(media: dict, live: dict, bot, chat_id, status_msg_id) -> dict:
+    os.makedirs(TMP_DIR, exist_ok=True)
+    session = await get_http_session()
+    _purge_tiktok_session_cookies(session)
+    title = (media.get("title") or "TikTok Live Photo").strip()
+    headers = {"User-Agent": USER_AGENT, "Referer": "https://www.tiktok.com/"}
+
+    await _safe_edit_status(bot, chat_id, status_msg_id, "<b>Downloading TikTok Live Photos...</b>", min_interval=0)
+    clip_paths: list[str] = []
+    audio_path = None
+    out_path = f"{TMP_DIR}/{uuid.uuid4().hex}_{sanitize_filename(title)}_live.mp4"
+    try:
+        for idx, url in enumerate(live.get("clips") or [], start=1):
+            clip_path = f"{TMP_DIR}/{uuid.uuid4().hex}_live{idx}.mp4"
+            try:
+                await _download_with_best_engine(
+                    session, url, clip_path, bot, chat_id, status_msg_id,
+                    f"Downloading TikTok Live Photo {idx}...", headers=headers,
+                )
+                if os.path.exists(clip_path) and os.path.getsize(clip_path) > 0:
+                    clip_paths.append(clip_path)
+            except Exception as e:
+                log.warning("TikTok live clip failed | index=%s err=%r", idx, e)
+                _safe_remove_file(clip_path, "failed live clip")
+        if not clip_paths:
+            raise RuntimeError("TikTok live clips download failed")
+
+        music_url = (live.get("music") or "").strip()
+        if music_url:
+            audio_path = f"{TMP_DIR}/{uuid.uuid4().hex}_live_audio.m4a"
+            try:
+                await _download_with_best_engine(
+                    session, music_url, audio_path, bot, chat_id, status_msg_id,
+                    "Downloading TikTok live photo audio...", headers=headers,
+                )
+                if not os.path.exists(audio_path) or os.path.getsize(audio_path) <= 0:
+                    _safe_remove_file(audio_path, "empty live audio")
+                    audio_path = None
+            except Exception as e:
+                log.warning("TikTok live audio failed | err=%r", e)
+                _safe_remove_file(audio_path, "failed live audio")
+                audio_path = None
+
+        await _safe_edit_status(bot, chat_id, status_msg_id, "<b>Rendering TikTok Live Photos...</b>", min_interval=0)
+        await asyncio.to_thread(_render_live_clips, clip_paths, audio_path, out_path)
+        duration = int(round(await asyncio.to_thread(_ffprobe_duration, out_path)))
+        log.info(
+            "TikTok live photos rendered | clips=%s audio=%s file=%s duration=%s",
+            len(clip_paths), bool(audio_path), out_path, duration,
+        )
+        return {
+            "path": out_path,
+            "title": title,
+            "desc": media.get("desc") or "",
+            "source": media.get("source") or "scraping",
+            "kind": "video",
+            "duration": duration,
+            "width": TIKTOK_SLIDESHOW_WIDTH,
+            "height": TIKTOK_SLIDESHOW_HEIGHT,
+        }
+    except Exception:
+        _safe_remove_file(out_path, "failed live render")
+        raise
+    finally:
+        for path in clip_paths:
+            _safe_remove_file(path, "live clip")
+        _safe_remove_file(audio_path, "live audio")
+
+
+async def _live_clips_for(media: dict, slides: int) -> dict:
+    probe_url = media.get("final_url") or media.get("target_url") or media.get("resolved_url") or ""
+    aweme_id = str(media.get("aweme_id") or "").strip()
+    if aweme_id and "/photo/" not in probe_url:
+        probe_url = f"https://www.tiktok.com/@_/video/{aweme_id}"
+    if not probe_url:
+        return {}
+    try:
+        from .fallback import tikwm_live_clips
+
+        return await tikwm_live_clips(probe_url, expected=slides)
+    except Exception as e:
+        log.debug("TikTok live clip probe failed | url=%s err=%r", probe_url, e)
+        return {}
+
+
 async def _download_tiktok_media(media: dict, bot, chat_id, status_msg_id, fmt_key="mp4"):
     kind = media.get("kind")
     images = media.get("images") or []
@@ -648,13 +797,17 @@ async def _download_tiktok_media(media: dict, bot, chat_id, status_msg_id, fmt_k
         return await _download_direct_video(media, bot, chat_id, status_msg_id)
 
     if kind == "album":
-        if len(images) <= 1 and fmt_key in ("video", "mp4", "slideshow_video"):
-            return await _download_direct_slideshow_video(media, bot, chat_id, status_msg_id)
-
-        if fmt_key in ("video", "mp4"):
+        if fmt_key in ("video", "mp4") and len(images) > 1:
             return {"choice_required": "tiktok_slideshow", "media": media}
 
-        if fmt_key == "slideshow_video":
+        wants_video = fmt_key in ("video", "mp4", "slideshow_video")
+        if wants_video:
+            live = await _live_clips_for(media, len(images))
+            if live:
+                try:
+                    return await _download_live_clips(media, live, bot, chat_id, status_msg_id)
+                except Exception as e:
+                    log.warning("TikTok live photos failed, falling back to still render | err=%r", e)
             return await _download_direct_slideshow_video(media, bot, chat_id, status_msg_id)
 
         await _safe_edit_status(bot, chat_id, status_msg_id, "<b>Downloading TikTok slideshow...</b>", min_interval=0)
