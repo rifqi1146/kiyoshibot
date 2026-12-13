@@ -13,7 +13,9 @@ from handlers.ai.billing import reply_no_credit as ai_reply_no_credit
 from handlers.join import require_join_or_block
 from rag.loader import load_chunked_docs
 from rag.retriever import retrieve_context
+from database.download_db import is_premium_user
 from utils import ai_memory
+from utils import file_create, file_extract
 from utils import search_settings
 from utils import web_tools
 from utils.config import OWNER_ID
@@ -233,7 +235,7 @@ def _reference_block(contexts: list[str]) -> str:
     )
 
 
-async def _build_messages(history: list, prompt: str) -> list[dict]:
+async def _build_messages(history: list, prompt: str, file_tools: bool = False) -> list[dict]:
     sys_text = _system_instruction()
     contexts = []
     try:
@@ -251,6 +253,8 @@ async def _build_messages(history: list, prompt: str) -> list[dict]:
 
     if web_tools.search_backend_available():
         blocks += web_tools.SEARCH_TOOL_HINT + "\n\n"
+    if file_tools:
+        blocks += file_create.FILE_TOOL_HINT + "\n\n"
 
     messages = [{"role": "system", "content": sys_text}]
     for h in history:
@@ -267,6 +271,37 @@ async def _build_messages(history: list, prompt: str) -> list[dict]:
     return messages
 
 
+async def _deliver_files(bot, msg, files: list | None) -> None:
+    if not files:
+        return
+    thread_id = getattr(msg, "message_thread_id", None) if getattr(msg.chat, "is_forum", False) else None
+    try:
+        await file_create.send_files(bot, msg.chat_id, files, reply_to=msg.message_id, thread_id=thread_id)
+    except Exception as e:
+        log.warning("Ask generated file delivery failed | err=%r", e)
+        file_create.reset(files)
+
+
+async def _extract_doc_block(bot, msg, user_id: int) -> str | None:
+    doc = file_extract.pick_document(msg)
+    if doc is None:
+        return ""
+    if not is_premium_user(user_id):
+        await _reply_thread(
+            bot,
+            msg,
+            "Reading files is a Premium feature. Upgrade with /buypremium to let me read your documents.",
+            parse_mode="HTML",
+        )
+        return None
+    try:
+        filename, text = await file_extract.extract_document(bot, doc)
+    except Exception as e:
+        await _reply_thread(bot, msg, f"Could not read that file: {html.escape(str(e))}", parse_mode="HTML")
+        return None
+    return file_extract.build_block(filename, text)
+
+
 async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prompt: str, messages: list[dict]) -> dict:
     from utils.rich_stream import stream_to_draft
 
@@ -280,10 +315,13 @@ async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prom
 
     sources: list = []
     usage: dict = {}
+    files: list | None = file_create.Outbox(user_id) if is_premium_user(user_id) else None
 
     async def gen():
         got = False
-        async for chunk in llm.chat_stream(messages, sources_out=sources, usage_out=usage):
+        async for chunk in llm.chat_stream(
+            messages, sources_out=sources, usage_out=usage, files_out=files
+        ):
             if chunk:
                 got = True
                 yield chunk
@@ -302,6 +340,7 @@ async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prom
         )
 
         if gen_stop.is_set():
+            file_create.cleanup(files or [])
             chunks, as_html, stored = _final_parts(raw)
             if not stored:
                 stored = "Response cancelled."
@@ -316,6 +355,7 @@ async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prom
             stored = "Model did not provide an answer."
             chunks, as_html = [stored], False
         last_id = await _send_chunks(bot, msg, chunks, as_html=as_html, sources=sources)
+        await _deliver_files(bot, msg, files)
         history.append({"user": prompt, "ai": stored})
         await ai_memory.set_history(user_id, history, last_id, msg.chat_id)
     except RuntimeError as e:
@@ -323,13 +363,15 @@ async def _ask_stream_dm(update, context, msg, user_id: int, history: list, prom
             stop = asyncio.Event()
             typing = asyncio.create_task(_typing_loop(bot, msg.chat_id, stop, None))
             try:
-                raw2 = await llm.chat(messages, sources_out=sources, usage_out=usage)
+                file_create.reset(files)
+                raw2 = await llm.chat(messages, sources_out=sources, usage_out=usage, files_out=files)
                 chunks, as_html, stored = _final_parts(raw2)
                 if not stored:
                     stored = "Model did not provide an answer."
                     chunks, as_html = [stored], False
                 await _stop_typing_task(stop, typing)
                 last_id = await _send_chunks(bot, msg, chunks, as_html=as_html, sources=sources)
+                await _deliver_files(bot, msg, files)
                 history.append({"user": prompt, "ai": stored})
                 await ai_memory.set_history(user_id, history, last_id, msg.chat_id)
             finally:
@@ -390,7 +432,7 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         prompt = (msg.text or "").replace("\xa0", " ").strip()
 
-    if not prompt:
+    if not prompt and not file_extract.pick_document(msg):
         return
 
     turn = await ai_credits.begin_turn(user_id)
@@ -401,7 +443,16 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_forum = getattr(msg.chat, "is_forum", False)
         thread_id = msg.message_thread_id if is_forum else None
         history = [] if fresh_session else await ai_memory.get_history(user_id)
-        messages = await _build_messages(history, prompt)
+        file_block = await _extract_doc_block(context.bot, msg, user_id)
+        if file_block is None:
+            await ai_credits.release_turn(turn)
+            turn = None
+            return
+        if not prompt and file_block:
+            prompt = "Ringkas dan jelaskan isi file ini."
+        messages = await _build_messages(history, prompt, file_tools=is_premium_user(user_id))
+        if file_block:
+            file_extract.inject_block(messages, file_block)
 
         is_dm = getattr(msg.chat, "type", None) == "private" or msg.chat_id > 0
         if is_dm:
@@ -441,14 +492,18 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 usage_collector=usage,
             )
         sources: list = []
+        files: list | None = file_create.Outbox(user_id) if is_premium_user(user_id) else None
         if not raw:
-            raw = await llm.chat(messages, sources_out=sources, usage_out=usage)
+            raw = await llm.chat(
+                messages, sources_out=sources, usage_out=usage, files_out=files
+            )
         chunks, as_html, stored = _final_parts(raw)
         if not stored:
             stored = "Model did not provide an answer."
             chunks, as_html = [stored], False
         await _stop_typing_task(stop, typing)
         last_sent_id = await _send_chunks(context.bot, msg, chunks, as_html=as_html, sources=sources)
+        await _deliver_files(context.bot, msg, files)
         if last_sent_id:
             history.append({"user": prompt, "ai": stored})
             await ai_memory.set_history(user_id, history, last_sent_id, msg.chat_id)

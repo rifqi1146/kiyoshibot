@@ -41,6 +41,7 @@ BOT_INTENT_KEYWORDS = {
     "grup", "admin", "moderasi", "moderation", "ban", "unban", "kick", "mute", "unmute",
     "bisu", "bisukan", "bungkam", "tendang", "keluarkan", "usir", "depak", "blokir",
     "tool", "tools", "moderator",
+    "excel", "pdf", "docx", "lampiran", "dokumen", "ringkas file", "baca file",
     "wlc", "welcome", "verifikasi", "verify", "captcha", "promote",
     "demote", "untag", "unverified",
     "nsfw", "spoiler", "autodl", "autodel", "asupann", "cacaa", "silent",

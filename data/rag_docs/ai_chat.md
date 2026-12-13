@@ -18,6 +18,13 @@ KiyoshiBot dilengkapi beberapa model AI canggih yang bisa diajak ngobrol, tanya 
 - Di grup, Caca hanya aktif jika admin sudah mengaktifkannya dengan `/cacaa enable`.
 - `/ask` dan `/caca` memakai sistem AI Credit gabungan berbasis token. Setiap pengguna mendapat free tier 10 chat per hari untuk `/ask` dan `/caca` (kuota yang sama, habis dipakai bersama), dan kuota di-reset otomatis setiap 00:00 WIB. Setelah kuota harian habis, top-up lewat `/aitopup` atau `/buyai` (setiap pembelian otomatis mengaktifkan Premium sesuai durasi paket). Cek sisa credit, sisa free tier hari ini, dan status Premium lewat `/aisaldo`.
 
+## AI Baca & Buat File (Premium)
+- Khusus user Premium: `/ask` dan `/caca` bisa membaca dokumen yang dikirim user (file .txt, .md, .csv, .json, .xml, .pdf, .xlsx, .docx) dan menggunakannya sebagai konteks jawaban. Maksud baca dokumen juga dikenal sebagai file analysis, document reading, atau summarize file.
+- Cara pakai: kirim file dengan caption `/ask <pertanyaan soal file>` atau `/caca <teks>`, atau reply pesan bot sambil mengirim file.
+- Khusus user Premium: `/ask` dan `/caca` juga bisa membuat dokumen unduhan (md, txt, csv, xlsx, pdf, docx) langsung dari chat ketika jawabannya lebih berguna sebagai file — misalnya tabel panjang atau laporan. File dikirim otomatis sebagai lampiran setelah jawaban, maks 3 file per jawaban.
+- Pengguna free tier / tanpa Premium tidak bisa baca atau buat file lewat AI; file akan ditolak dengan pesan upgrade Premium.
+- Kata kunci terkait fitur ini: buat excel, buat pdf, buat file, dokumen, lampiran, ringkas file, baca file, download file.
+
 ## Caca & AI Moderation di Grup
 - Caca punya tool moderasi nyata di grup: mute, unmute, ban, unban, kick, promote, demote, dan tag anggota.
 - Cara pakai: tinggal minta langsung ke Caca, misalnya `/caca mute @user 2 jam`, `/caca buka mute dia`, atau `/caca tendang si spammer`. Tidak perlu ngetik `/mute` atau `/unmute` manual.

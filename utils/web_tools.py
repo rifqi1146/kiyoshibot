@@ -216,7 +216,7 @@ def _normalize_calls(raw: list[dict]) -> list[dict]:
     return out
 
 
-async def _execute_one(call: dict, sources_out: list | None = None) -> dict:
+async def _execute_search(call: dict, sources_out: list | None = None, files_out: list | None = None) -> dict:
     query = _call_query(call)
     try:
         result = await run_web_search(query, sources_out=sources_out) if query else ""
@@ -232,12 +232,43 @@ async def _execute_one(call: dict, sources_out: list | None = None) -> dict:
     }
 
 
-async def _execute_calls(calls: list[dict], sources_out: list | None = None) -> list[dict]:
+async def _execute_create_file(call: dict, sources_out: list | None = None, files_out: list | None = None) -> dict:
+    from utils.file_create import execute_create_file
+
+    result = await execute_create_file(_call_arguments(call), files_out)
+    return {"role": "tool", "tool_call_id": call["id"], "content": result}
+
+
+TOOL_HANDLERS = {
+    "web_search": _execute_search,
+    "create_file": _execute_create_file,
+}
+
+
+async def _execute_one(call: dict, sources_out: list | None = None, files_out: list | None = None) -> dict:
+    name = _call_name(call)
+    handler = TOOL_HANDLERS.get(name)
+    if handler is None:
+        return {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": f"Tool tidak tersedia: {name}",
+        }
+    return await handler(call, sources_out, files_out)
+
+
+async def _execute_calls(
+    calls: list[dict], sources_out: list | None = None, files_out: list | None = None
+) -> list[dict]:
     if not calls:
         return []
     if len(calls) == 1:
-        return [await _execute_one(calls[0], sources_out)]
-    return list(await asyncio.gather(*(_execute_one(c, sources_out) for c in calls)))
+        return [await _execute_one(calls[0], sources_out, files_out)]
+    if all(_call_name(c) == "web_search" for c in calls):
+        return list(
+            await asyncio.gather(*(_execute_one(c, sources_out, files_out) for c in calls))
+        )
+    return [await _execute_one(c, sources_out, files_out) for c in calls]
 
 
 async def _stream_events(session, endpoint, headers, payload, timeout, usage_out=None):
@@ -371,8 +402,16 @@ async def stream_completion(
     use_tools: bool = True,
     max_rounds: int = 2,
     sources_out: list | None = None,
+    files_out: list | None = None,
 ):
-    if not search_backend_available():
+    from utils.file_create import CREATE_FILE_TOOL
+
+    active_tools: list[dict] = []
+    if use_tools and search_backend_available():
+        active_tools.append(WEB_SEARCH_TOOL)
+    if use_tools and files_out is not None:
+        active_tools.append(CREATE_FILE_TOOL)
+    if not active_tools:
         use_tools = False
 
     session = get_http_session()
@@ -390,7 +429,7 @@ async def stream_completion(
             "temperature": temperature,
             "max_completion_tokens": max_tokens,
             "stream": True,
-            "tools": [WEB_SEARCH_TOOL],
+            "tools": active_tools,
             "tool_choice": "auto",
         }
         if extra:
@@ -423,15 +462,16 @@ async def stream_completion(
         if pending:
             calls = _normalize_calls(pending)
             log.info(
-                "Search tool called | model=%s round=%s queries=%s",
+                "Tool calls | model=%s round=%s names=%s queries=%s",
                 model,
                 round_idx + 1,
-                [_call_query(c) for c in calls],
+                [_call_name(c) for c in calls],
+                [_call_query(c) for c in calls if _call_name(c) == "web_search"],
             )
             current.append(
                 {"role": "assistant", "content": text or None, "tool_calls": calls}
             )
-            current.extend(await _execute_calls(calls, sources_out))
+            current.extend(await _execute_calls(calls, sources_out, files_out))
             searched = True
             yield RESET
             continue
@@ -502,6 +542,7 @@ async def complete_with_search(
     extra: dict | None = None,
     use_tools: bool = True,
     sources_out: list | None = None,
+    files_out: list | None = None,
 ) -> str:
     parts: list[str] = []
     async for piece in stream_completion(
@@ -516,6 +557,7 @@ async def complete_with_search(
         extra=extra,
         use_tools=use_tools,
         sources_out=sources_out,
+        files_out=files_out,
     ):
         if piece is RESET:
             parts = []

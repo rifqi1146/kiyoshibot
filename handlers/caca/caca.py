@@ -19,6 +19,8 @@ from database import caca_db
 from utils import caca_memory
 from handlers.ai import credits as ai_credits
 from handlers.ai.billing import reply_no_credit as ai_reply_no_credit
+from database.download_db import is_premium_user
+from utils import file_create, file_extract
 
 logger = logging.getLogger(__name__)
 
@@ -489,7 +491,7 @@ async def _headers() -> dict:
     }
 
 
-async def _chat_completion(messages: list[dict], model: str | None = None, sources_out: list | None = None) -> tuple[str, dict]:
+async def _chat_completion(messages: list[dict], model: str | None = None, sources_out: list | None = None, files_out: list | None = None) -> tuple[str, dict]:
     headers = await _headers()
     extra = await _extra_payload()
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -512,6 +514,7 @@ async def _chat_completion(messages: list[dict], model: str | None = None, sourc
                 usage_out=usage,
                 extra=extra,
                 sources_out=sources_out,
+                files_out=files_out,
             )
         except Exception as e:
             if has_images and _is_vision_rejected_error(e) and active_model != _VISION_FALLBACK_MODEL:
@@ -553,7 +556,7 @@ async def _chat_completion(messages: list[dict], model: str | None = None, sourc
     return last_content, usage
 
 
-async def _caca_chat_stream(messages: list[dict], usage_out: dict | None = None, model: str | None = None, sources_out: list | None = None):
+async def _caca_chat_stream(messages: list[dict], usage_out: dict | None = None, model: str | None = None, sources_out: list | None = None, files_out: list | None = None):
     headers = await _headers()
     extra = await _extra_payload()
     active_model = model or CACA_MODEL
@@ -572,6 +575,7 @@ async def _caca_chat_stream(messages: list[dict], usage_out: dict | None = None,
             usage_out=usage_out,
             extra=extra,
             sources_out=sources_out,
+            files_out=files_out,
         ):
             got_any = True
             yield piece
@@ -593,6 +597,7 @@ async def _caca_chat_stream(messages: list[dict], usage_out: dict | None = None,
                 usage_out=usage_out,
                 extra=extra,
                 sources_out=sources_out,
+                files_out=files_out,
             ):
                 got_any = True
                 yield piece
@@ -605,6 +610,16 @@ async def _caca_chat_stream(messages: list[dict], usage_out: dict | None = None,
         "Caca stream success | model=%s tokens_max=%s usage=%s",
         active_model, CACA_MAX_TOKENS, usage_out or {},
     )
+
+async def _deliver_files(bot, msg, files: list | None) -> None:
+    if not files:
+        return
+    try:
+        await file_create.send_files(bot, msg.chat_id, files, reply_to=msg.message_id, thread_id=_get_thread_id(msg))
+    except Exception as e:
+        logger.warning("Caca generated file delivery failed | err=%r", e)
+        file_create.reset(files)
+
 
 async def _caca_stream_dm(update, context, msg, user_id, history, prompt, messages, billing: dict | None = None, model: str | None = None, mode: str | None = None):
     from utils.rich_stream import stream_to_draft
@@ -621,11 +636,13 @@ async def _caca_stream_dm(update, context, msg, user_id, history, prompt, messag
     billing["streamed"] = False
     billing["stream_completed"] = False
     sources: list = []
+    files: list | None = file_create.Outbox(user_id) if is_premium_user(user_id) else None
 
     async def gen():
         got = False
         async for chunk in _caca_chat_stream(
-            messages, usage_out=billing["usage"], model=model, sources_out=sources
+            messages, usage_out=billing["usage"], model=model,
+            sources_out=sources, files_out=files,
         ):
             got = True
             yield chunk
@@ -649,6 +666,7 @@ async def _caca_stream_dm(update, context, msg, user_id, history, prompt, messag
         )
         billing["streamed"] = True
         if gen_stop.is_set():
+            file_create.cleanup(files or [])
             clean_md = _clean_caca_output(raw) or "⏹ Jawaban dibatalkan."
             last_id = await _send_chunks(bot, msg, [clean_md], sources=sources)
             await save(clean_md, last_id)
@@ -658,7 +676,8 @@ async def _caca_stream_dm(update, context, msg, user_id, history, prompt, messag
         if _is_model_refusal(raw):
             logger.warning("Caca stream refused, retrying without stream | text=%r", str(raw)[:80])
             try:
-                raw3, usage3 = await _chat_completion(messages, model=model, sources_out=sources)
+                file_create.reset(files)
+                raw3, usage3 = await _chat_completion(messages, model=model, sources_out=sources, files_out=files)
                 billing["usage"].update(usage3)
                 if not _is_model_refusal(raw3):
                     clean_md = _clean_caca_output(raw3) or "Model did not provide an answer."
@@ -669,6 +688,7 @@ async def _caca_stream_dm(update, context, msg, user_id, history, prompt, messag
                 sources = []
         chunks = split_message(clean_md, 4000)
         last_id = await _send_chunks(bot, msg, chunks, sources=sources)
+        await _deliver_files(bot, msg, files)
         await save(clean_md, last_id)
         billing["stream_completed"] = True
     except RuntimeError as e:
@@ -678,7 +698,8 @@ async def _caca_stream_dm(update, context, msg, user_id, history, prompt, messag
         thread_id = _get_thread_id(msg)
         typing = asyncio.create_task(_typing_loop(bot, msg.chat_id, stop, message_thread_id=thread_id))
         try:
-            raw2, usage2 = await _chat_completion(messages, model=model, sources_out=sources)
+            file_create.reset(files)
+            raw2, usage2 = await _chat_completion(messages, model=model, sources_out=sources, files_out=files)
             billing["usage"].update(usage2)
             clean_md = _clean_caca_output(raw2) or "Model did not provide an answer."
             if _is_model_refusal(raw2):
@@ -687,6 +708,7 @@ async def _caca_stream_dm(update, context, msg, user_id, history, prompt, messag
             chunks = split_message(clean_md, 4000)
             await _stop_typing_task(stop, typing)
             last_id = await _send_chunks(bot, msg, chunks, sources=sources)
+            await _deliver_files(bot, msg, files)
             await save(clean_md, last_id)
             billing["stream_completed"] = True
         finally:
@@ -696,10 +718,12 @@ async def _caca_stream_dm(update, context, msg, user_id, history, prompt, messag
             app.bot_data.pop(stop_key, None)
 
 
-def _build_persona_messages(system_prompt: str, history: list, user_prompt: str, bot_info: str = "", images: list | None = None) -> list[dict]:
+def _build_persona_messages(system_prompt: str, history: list, user_prompt: str, bot_info: str = "", images: list | None = None, file_tools: bool = False) -> list[dict]:
     search_block = ""
     if web_tools.search_backend_available():
         search_block = "\n\n" + web_tools.SEARCH_TOOL_HINT
+    if file_tools:
+        search_block += "\n\n" + file_create.FILE_TOOL_HINT
 
 
     bot_block = ""
@@ -784,11 +808,31 @@ def _build_persona_messages(system_prompt: str, history: list, user_prompt: str,
     return messages
 
 
+async def _extract_doc_block(context, msg, user_id: int, em: str):
+    doc = file_extract.pick_document(msg)
+    if doc is None:
+        return "", ""
+    if not is_premium_user(user_id):
+        await _reply_thread(
+            context.bot,
+            msg,
+            f"{em} Baca file cuma buat user Premium sayang, upgrade dulu ya biar aku bisa bukain 🥺",
+        )
+        return None, ""
+    try:
+        filename, text = await file_extract.extract_document(context.bot, doc)
+    except Exception as e:
+        await _reply_thread(context.bot, msg, f"{em} File-nya nggak bisa aku baca sayang: {e}")
+        return None, ""
+    return file_extract.build_block(filename, text), f"[Kirim file: {filename}]"
+
+
 async def _extract_caca_input(context, msg, user_id: int, text: str, caption: str, text_cmd, caption_cmd, em: str):
     prompt = ""
     fresh_session = False
     media_label = ""
     image_urls: list[str] = []
+    file_block = ""
 
     if text_cmd or caption_cmd:
         fresh_session = True
@@ -801,14 +845,19 @@ async def _extract_caca_input(context, msg, user_id: int, text: str, caption: st
             elif reason and reason not in ("tidak_ada_media", "bukan_gambar"):
                 await _reply_thread(context.bot, msg, _media_error_reply(reason))
                 return None
-        if not prompt and not image_urls:
+        file_block, doc_label = await _extract_doc_block(context, msg, user_id, em)
+        if file_block is None:
+            return None
+        if doc_label and not media_label:
+            media_label = doc_label
+        if not prompt and not image_urls and not file_block:
             await _reply_thread(
                 context.bot,
                 msg,
                 f"{em} Pake gini:\n/caca <teks>\natau reply pesan gue buat ngobrol.",
             )
             return None
-        return prompt, fresh_session, media_label, image_urls
+        return prompt, fresh_session, media_label, image_urls, file_block
 
     if msg.reply_to_message:
         history = await caca_memory.get_history(user_id)
@@ -831,10 +880,15 @@ async def _extract_caca_input(context, msg, user_id: int, text: str, caption: st
             elif reason and reason not in ("tidak_ada_media", "bukan_gambar"):
                 await _reply_thread(context.bot, msg, _media_error_reply(reason))
                 return None
+        file_block, doc_label = await _extract_doc_block(context, msg, user_id, em)
+        if file_block is None:
+            return None
+        if doc_label and not media_label:
+            media_label = doc_label
 
-    if not prompt and not image_urls:
+    if not prompt and not image_urls and not file_block:
         return None
-    return prompt, fresh_session, media_label, image_urls
+    return prompt, fresh_session, media_label, image_urls, file_block
 
 
 async def _send_caca_group_reply(
@@ -853,6 +907,7 @@ async def _send_caca_group_reply(
     stop: asyncio.Event,
 ):
     sources: list = []
+    files: list | None = file_create.Outbox(user_id) if is_premium_user(user_id) else None
     if mod_active:
         from handlers.moderation.ai_tools import run_moderation_loop
         raw = await run_moderation_loop(
@@ -874,7 +929,7 @@ async def _send_caca_group_reply(
         billing["usage"].setdefault("prompt_tokens", 0)
         billing["usage"].setdefault("completion_tokens", 0)
     else:
-        raw, usage = await _chat_completion(messages, model=model, sources_out=sources)
+        raw, usage = await _chat_completion(messages, model=model, sources_out=sources, files_out=files)
         billing["usage"].update(usage)
     clean_md = _clean_caca_output(raw) or "Model did not provide an answer."
     if _is_model_refusal(raw):
@@ -883,6 +938,7 @@ async def _send_caca_group_reply(
     chunks = split_message(clean_md, 4000)
     stop.set()
     last_id = await _send_chunks(context.bot, msg, chunks, sources=sources)
+    await _deliver_files(context.bot, msg, files)
     history.extend([
         {"role": "user", "content": memory_prompt},
         {"role": "assistant", "content": clean_md},
@@ -927,7 +983,7 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         extracted = await _extract_caca_input(context, msg, user_id, text, caption, text_cmd, caption_cmd, em)
         if extracted is None:
             return
-        prompt, fresh_session, media_label, image_urls = extracted
+        prompt, fresh_session, media_label, image_urls, file_block = extracted
 
         turn = await ai_credits.begin_turn(user_id)
         if turn.denied:
@@ -944,7 +1000,10 @@ async def caca_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             system_prompt, history, prompt,
             bot_info=bot_info,
             images=image_urls or None,
+            file_tools=is_premium_user(user_id),
         )
+        if file_block:
+            file_extract.inject_block(messages, file_block)
 
         mod_active = False
         if chat and chat.type in ("group", "supergroup"):

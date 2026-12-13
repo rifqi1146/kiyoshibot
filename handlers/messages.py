@@ -33,7 +33,7 @@ AI_REPLY_FILTER = (
         filters.TEXT
         | filters.CAPTION
         | filters.PHOTO
-        | filters.Document.IMAGE
+        | filters.Document.ALL
         | filters.Sticker.ALL
     )
     & ~filters.COMMAND
@@ -47,8 +47,14 @@ BROADCAST_CAPTION_FILTER = (
 
 CACA_CAPTION_FILTER = (
     filters.CAPTION
-    & (filters.PHOTO | filters.Document.IMAGE | filters.Sticker.ALL)
+    & (filters.PHOTO | filters.Document.ALL | filters.Sticker.ALL)
     & filters.CaptionRegex(r"(?i)^/(?:caca|chai|sayang)\b")
+)
+
+ASK_CAPTION_FILTER = (
+    filters.CAPTION
+    & filters.Document.ALL
+    & filters.CaptionRegex(r"(?i)^/ask(?:@[A-Za-z0-9_]+)?(?:\s|$)")
 )
 
 async def ai_reply_router(update, context):
@@ -155,6 +161,10 @@ def register_messages(app):
     )
     app.add_handler(
         MessageHandler(CACA_CAPTION_FILTER, caca_cmd),
+        group=-2,
+    )
+    app.add_handler(
+        MessageHandler(ASK_CAPTION_FILTER, ai_cmd),
         group=-2,
     )
     app.add_handler(
