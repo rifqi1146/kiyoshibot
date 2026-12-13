@@ -228,6 +228,13 @@ async def post_shutdown(app):
     except Exception:
         log.exception("Failed to stop background tasks")
     try:
+        from utils import libsql
+        if libsql.enabled():
+            result = await libsql.push_on_shutdown()
+            log.info("libSQL shutdown push | %s", result)
+    except Exception:
+        log.exception("Failed to push data to libSQL on shutdown")
+    try:
         await shutdown_mtproto_uploader(app)
     except Exception:
         log.exception("Failed to shutdown MTProto uploader")

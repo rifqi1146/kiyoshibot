@@ -272,7 +272,19 @@ async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         await run_backup(context.bot)
-        await status.edit_text("Backup sent to log chat.")
+        cloud_note = "libSQL: not configured"
+        try:
+            from utils import libsql
+            if libsql.enabled():
+                summary = await asyncio.wait_for(libsql.push_all(), timeout=180)
+                cloud_note = (
+                    f"libSQL: pushed slot {summary['slot']}, "
+                    f"{summary['files']} files, {summary['tables']} tables, {summary['rows']} rows"
+                )
+        except Exception as cloud_err:
+            cloud_note = f"libSQL push failed: {cloud_err}"
+            log.warning("libSQL manual backup failed | err=%s", cloud_err)
+        await status.edit_text(f"Backup sent to log chat.\n{cloud_note}")
 
     except Exception as e:
         await status.edit_text(
@@ -295,7 +307,19 @@ async def restore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = reply.document if reply else None
 
     if not doc:
-        return await msg.reply_text("Reply to a .zip file with /restore")
+        status0 = await msg.reply_text("Restoring data from libSQL cloud...")
+        try:
+            from utils import libsql
+            if not libsql.enabled():
+                return await status0.edit_text("libSQL not configured (LIBSQL_URL/LIBSQL_TOKEN).")
+            result = await asyncio.wait_for(libsql.pull_all(only_missing=False), timeout=300)
+            reload_errors = await _reload_runtime_state(context.application)
+            names = ", ".join(result.get("restored") or [])
+            note = f"\nReload errors: {', '.join(reload_errors)}" if reload_errors else ""
+            return await status0.edit_text(f"Restored from libSQL cloud ({len(result.get('restored') or [])} files): {names}{note}\nRestart the bot to fully apply pooled connections.")
+        except Exception as e:
+            log.exception("libSQL restore failed")
+            return await status0.edit_text(f"Error:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
 
     file_name = (doc.file_name or "").lower()
     if not file_name.endswith(".zip"):

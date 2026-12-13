@@ -53,6 +53,12 @@ async def _startup_asupan(app):
 
 async def startup_tasks(app):
     try:
+        from utils import libsql
+        result = await libsql.boot_sync()
+        log.info("libSQL boot sync | %s", result)
+    except Exception:
+        log.exception("libSQL boot sync failed")
+    try:
         from database.asupan_db import init_asupan_storage
         init_asupan_storage()
         log.info("✓ Asupan DB initialized")
@@ -122,6 +128,12 @@ async def startup_tasks(app):
         log.info("✓ Auto backup scheduler initialized")
     except Exception:
         log.exception("Auto backup init failed")
+    try:
+        from utils.libsql import start_sync
+        start_sync(app)
+        log.info("✓ libSQL sync scheduler initialized")
+    except Exception:
+        log.exception("libSQL sync init failed")
     _create_background_task(app, _startup_asupan(app), "Startup asupan")
     _create_background_task(app, start_downloads_sweeper(), "Downloads sweeper")
 
@@ -165,6 +177,11 @@ async def shutdown_background_tasks(app):
         await stop_auto_backup(app)
     except Exception:
         log.exception("Failed to stop auto backup task")
+    try:
+        from utils.libsql import stop_sync
+        await stop_sync(app)
+    except Exception:
+        log.exception("Failed to stop libSQL sync task")
     tasks = list(app.bot_data.get("_background_tasks", ()))
     for task in tasks:
         if task and not task.done():

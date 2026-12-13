@@ -9,14 +9,32 @@ log = logging.getLogger(__name__)
 
 
 _local = threading.local()
-
+_POOLS: list[dict[str, sqlite3.Connection]] = []
+_POOLS_LOCK = threading.Lock()
 
 def _get_thread_pool() -> dict[str, sqlite3.Connection]:
     pool = getattr(_local, "pool", None)
     if pool is None:
         pool = {}
         _local.pool = pool
+        with _POOLS_LOCK:
+            _POOLS.append(pool)
     return pool
+
+def invalidate_all() -> int:
+    with _POOLS_LOCK:
+        pools = list(_POOLS)
+        _POOLS.clear()
+    closed = 0
+    for pool in pools:
+        for con in list(pool.values()):
+            try:
+                sqlite3.Connection.close(con)
+                closed += 1
+            except sqlite3.Error as e:
+                log.debug("Pooled connection invalidate failed: %r", e)
+        pool.clear()
+    return closed
 
 
 class _PooledConnection(sqlite3.Connection):
