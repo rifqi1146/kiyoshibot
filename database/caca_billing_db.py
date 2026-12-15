@@ -42,8 +42,7 @@ _PRICING_CACHE: tuple[str, dict[str, int]] | None = None
 
 MIN_CREDITS_TO_CHAT = int(os.getenv("CACA_MIN_CREDITS_TO_CHAT", "50"))
 RESERVE_AMOUNT = int(os.getenv("CACA_RESERVE_AMOUNT", "2000"))
-FREE_CHAT_LIMIT = min(int(os.getenv("AI_FREE_CHAT_LIMIT", "10")), 10)
-FREE_PROMPT_LIMIT = FREE_CHAT_LIMIT
+FREE_DAILY_CREDITS = int(os.getenv("AI_FREE_DAILY_CREDITS", "15000"))
 WIB = timezone(timedelta(hours=7))
 
 _FREECACA_CACHE: bool | None = None
@@ -157,6 +156,7 @@ def init_db():
                 user_id             INTEGER PRIMARY KEY,
                 usage_date          TEXT NOT NULL DEFAULT '',
                 prompts_used        INTEGER NOT NULL DEFAULT 0,
+                credits_used        INTEGER NOT NULL DEFAULT 0,
                 first_used_at       REAL NOT NULL,
                 last_used_at        REAL NOT NULL
             )
@@ -166,6 +166,10 @@ def init_db():
             con.execute("ALTER TABLE ai_free_usage ADD COLUMN usage_date TEXT NOT NULL DEFAULT ''")
         except sqlite3.OperationalError as e:
             log.debug("Skipping ai_free_usage migration: %r", e)
+        try:
+            con.execute("ALTER TABLE ai_free_usage ADD COLUMN credits_used INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError as e:
+            log.debug("Skipping ai_free_usage credits migration: %r", e)
         con.execute(
             """
             CREATE TABLE IF NOT EXISTS caca_settings (
@@ -240,23 +244,12 @@ def next_free_reset(now: float | None = None) -> float:
 
 def _free_used_for_date(con, user_id: int, today: str) -> int:
     row = con.execute(
-        "SELECT usage_date, prompts_used FROM ai_free_usage WHERE user_id = ?",
+        "SELECT usage_date, credits_used FROM ai_free_usage WHERE user_id = ?",
         (int(user_id),),
     ).fetchone()
     if not row or row[0] != today:
         return 0
     return int(row[1] or 0)
-
-
-def refund_free_prompt(user_id: int, usage_date: str | None = None) -> None:
-    today = usage_date or free_usage_date()
-    with db_session(DB_PATH) as con:
-        con.execute(
-            "UPDATE ai_free_usage SET prompts_used = prompts_used - 1 "
-            "WHERE user_id = ? AND usage_date = ? AND prompts_used > 0",
-            (int(user_id), today),
-        )
-        con.commit()
 
 
 def get_free_usage(user_id: int) -> dict[str, Any]:
@@ -266,46 +259,98 @@ def get_free_usage(user_id: int) -> dict[str, Any]:
         used = _free_used_for_date(con, user_id, today)
     return {
         "usage_date": today,
-        "prompts_used": used,
-        "prompts_limit": FREE_CHAT_LIMIT,
-        "prompts_remaining": max(0, FREE_CHAT_LIMIT - used),
+        "credits_used": used,
+        "credits_limit": FREE_DAILY_CREDITS,
+        "credits_remaining": max(0, FREE_DAILY_CREDITS - used),
         "resets_at": next_free_reset(now),
     }
 
 
-def consume_free_prompt(user_id: int) -> bool:
+def begin_free_turn(user_id: int) -> bool:
     now = time.time()
     today = free_usage_date(now)
     with db_session(DB_PATH) as con:
         try:
             con.execute("BEGIN IMMEDIATE")
-            used = _free_used_for_date(con, user_id, today)
-            if used >= FREE_CHAT_LIMIT:
-                con.execute("ROLLBACK")
-                return False
-            con.execute(
-                """
-                INSERT INTO ai_free_usage (user_id, usage_date, prompts_used, first_used_at, last_used_at)
-                VALUES (?, ?, 1, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                  usage_date = excluded.usage_date,
-                  prompts_used = ?,
-                  first_used_at = CASE
-                    WHEN ai_free_usage.usage_date = excluded.usage_date
-                    THEN ai_free_usage.first_used_at ELSE excluded.first_used_at END,
-                  last_used_at = excluded.last_used_at
-                """,
-                (int(user_id), today, now, now, used + 1),
-            )
+            row = con.execute(
+                "SELECT usage_date, credits_used FROM ai_free_usage WHERE user_id = ?",
+                (int(user_id),),
+            ).fetchone()
+            if not row or row[0] != today:
+                con.execute(
+                    """
+                    INSERT INTO ai_free_usage (user_id, usage_date, prompts_used, credits_used, first_used_at, last_used_at)
+                    VALUES (?, ?, 0, 0, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                      usage_date = excluded.usage_date,
+                      prompts_used = 0,
+                      credits_used = 0,
+                      first_used_at = excluded.first_used_at,
+                      last_used_at = excluded.last_used_at
+                    """,
+                    (int(user_id), today, now, now),
+                )
+                used = 0
+            else:
+                used = int(row[1] or 0)
+                if FREE_DAILY_CREDITS - used < MIN_CREDITS_TO_CHAT:
+                    con.execute("ROLLBACK")
+                    return False
+                con.execute(
+                    "UPDATE ai_free_usage SET last_used_at = ? WHERE user_id = ?",
+                    (now, int(user_id)),
+                )
             con.execute("COMMIT")
-            return True
+            return FREE_DAILY_CREDITS - used >= MIN_CREDITS_TO_CHAT
         except Exception as e:
             try:
                 con.execute("ROLLBACK")
             except sqlite3.Error as rollback_err:
-                log.debug("Consume free prompt rollback failed: %r", rollback_err)
-            log.warning("Consume free prompt failed | user_id=%s err=%r", user_id, e)
+                log.debug("Begin free turn rollback failed: %r", rollback_err)
+            log.warning("Begin free turn failed | user_id=%s err=%r", user_id, e)
             return False
+
+
+def calculate_credit_cost(prompt_tokens: int, completion_tokens: int) -> int:
+    pricing = get_pricing()
+    prompt = max(0, int(prompt_tokens))
+    completion = max(0, int(completion_tokens))
+    return (prompt * pricing["rate_input_token"]) + (completion * pricing["rate_output_token"])
+
+
+def settle_free_usage(
+    *,
+    user_id: int,
+    usage_date: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    chat_id: int,
+    model: str,
+) -> int:
+    now = time.time()
+    prompt_tokens = max(0, int(prompt_tokens))
+    completion_tokens = max(0, int(completion_tokens))
+    cost_credits = calculate_credit_cost(prompt_tokens, completion_tokens)
+    with db_session(DB_PATH) as con:
+        con.execute(
+            "UPDATE ai_free_usage SET credits_used = credits_used + ?, last_used_at = ? "
+            "WHERE user_id = ? AND usage_date = ?",
+            (cost_credits, now, int(user_id), str(usage_date)),
+        )
+        con.execute(
+            """
+            INSERT INTO caca_usage_logs (
+                user_id, chat_id, reservation_id, prompt_tokens,
+                completion_tokens, total_tokens, cost_credits, is_billed, model, created_at
+            ) VALUES (?, ?, NULL, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (
+                int(user_id), int(chat_id), prompt_tokens, completion_tokens,
+                prompt_tokens + completion_tokens, cost_credits, str(model), now,
+            ),
+        )
+        con.commit()
+    return cost_credits
 
 
 def _default_pricing() -> dict[str, int]:
@@ -853,8 +898,7 @@ def settle_usage(
 
     cost_credits = 0
     if is_billed:
-        pricing = get_pricing()
-        cost_credits = (prompt_tokens * pricing["rate_input_token"]) + (completion_tokens * pricing["rate_output_token"])
+        cost_credits = calculate_credit_cost(prompt_tokens, completion_tokens)
 
     with db_session(DB_PATH) as con:
         con.row_factory = sqlite3.Row

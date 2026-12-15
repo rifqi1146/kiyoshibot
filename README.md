@@ -134,8 +134,8 @@ instead of opening the storefront publicly.
 
 `/aitopup`, `/buyai`, `/aisaldo` sell shared AI credits for `/ask` and `/caca`
 through QRIS with a multi-lot FEFO ledger, per-token settlement, expiry, and a
-daily free tier quota (`AI_FREE_CHAT_LIMIT`, 10 chats/day, hard cap 10, resetting at
-00:00 WIB). Every top-up also
+daily free credit allowance (`AI_FREE_DAILY_CREDITS`, 15,000 credits/day spent by
+actual token usage, resetting at 00:00 WIB). Every top-up also
 grants Premium for the purchased duration. `/freeai`, `/aiadmin`, `/addcredit`
 are owner controls.
 
@@ -491,7 +491,7 @@ connection timeout. Connections without `busy_timeout` raise
 | `caca_mode.py` | `/mode` persona switcher with credit-based gating. |
 | `caca_group.py` | `/cacaa` per-group controls. |
 | `ai/billing.py` | `/aitopup`, `/buyai`, `/aisaldo`, `/freeai`, `/aiadmin`, `/aiprice`, and `/addcredit` (Rich Message UI, QRIS lifecycle, live pricing editor). |
-| `ai/credits.py` | Shared turn gate: owner/free-AI bypass, credit reservation, daily free tier chats, settlement. |
+| `ai/credits.py` | Shared turn gate: owner/free-AI bypass, credit reservation, daily free credits, settlement. |
 
 ### `handlers/ask/` — `/ask`
 

@@ -19,7 +19,7 @@ def _mode_allowed(user_id: int) -> bool:
             return True
         if caca_billing_db.has_active_credit(user_id, min_credits=1):
             return True
-        return caca_billing_db.get_free_usage(user_id)["prompts_remaining"] > 0
+        return caca_billing_db.get_free_usage(user_id)["credits_remaining"] >= caca_billing_db.MIN_CREDITS_TO_CHAT
     except Exception as e:
         logger.warning("AI access check failed in /mode | err=%r", e)
         return False

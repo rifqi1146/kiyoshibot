@@ -57,10 +57,10 @@ async def begin_turn(user_id: int) -> AiTurn:
         )
 
     usage = await asyncio.to_thread(bill.get_free_usage, uid)
-    if usage["prompts_remaining"] > 0 and await asyncio.to_thread(bill.consume_free_prompt, uid):
+    if usage["credits_remaining"] >= bill.MIN_CREDITS_TO_CHAT and await asyncio.to_thread(bill.begin_free_turn, uid):
         return AiTurn(
             user_id=uid, access=ACCESS_FREE_TIER, allowed=True,
-            free_remaining=usage["prompts_remaining"] - 1,
+            free_remaining=usage["credits_remaining"],
             free_date=usage["usage_date"],
             detail=usage,
         )
@@ -103,16 +103,27 @@ async def settle_turn(
         prompt_tokens = estimate_tokens(messages)
         log.warning("AI usage missing, using estimate | user_id=%s est_input=%s", turn.user_id, prompt_tokens)
     try:
-        cost = await asyncio.to_thread(
-            bill.settle_usage,
-            user_id=turn.user_id,
-            chat_id=chat_id,
-            reservation_id=turn.reservation_id,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            model=model,
-            is_billed=turn.billed,
-        )
+        if turn.access == ACCESS_FREE_TIER:
+            cost = await asyncio.to_thread(
+                bill.settle_free_usage,
+                user_id=turn.user_id,
+                usage_date=turn.free_date or bill.free_usage_date(),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                chat_id=chat_id,
+                model=model,
+            )
+        else:
+            cost = await asyncio.to_thread(
+                bill.settle_usage,
+                user_id=turn.user_id,
+                chat_id=chat_id,
+                reservation_id=turn.reservation_id,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                model=model,
+                is_billed=turn.billed,
+            )
         log.info(
             "AI settled | user_id=%s access=%s billed=%s prompt=%s completion=%s cost=%s",
             turn.user_id, turn.access, turn.billed, prompt_tokens, completion_tokens, cost,
@@ -128,10 +139,6 @@ async def release_turn(turn: AiTurn | None) -> None:
     if not turn:
         return
     if turn.access == ACCESS_FREE_TIER:
-        try:
-            await asyncio.to_thread(bill.refund_free_prompt, turn.user_id, turn.free_date)
-        except Exception as e:
-            log.warning("Free prompt refund failed | user_id=%s err=%r", turn.user_id, e)
         return
     if not turn.reservation_id:
         return
@@ -140,9 +147,9 @@ async def release_turn(turn: AiTurn | None) -> None:
     except Exception as e:
         log.warning("AI reservation release failed | res=%s err=%r", turn.reservation_id, e)
 
-def remaining_free_prompts(user_id: int) -> int:
+def remaining_free_credits(user_id: int) -> int:
     try:
-        return bill.get_free_usage(user_id)["prompts_remaining"]
+        return bill.get_free_usage(user_id)["credits_remaining"]
     except Exception as e:
-        log.warning("Free prompt read failed | err=%r", e)
+        log.warning("Free credit read failed | err=%r", e)
         return 0

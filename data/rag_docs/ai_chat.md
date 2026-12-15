@@ -16,7 +16,7 @@ KiyoshiBot dilengkapi beberapa model AI canggih yang bisa diajak ngobrol, tanya 
 - Caca juga tahu fitur-fitur KiyoshiBot. Kalau ditanya soal fitur bot, Caca menjawab sesuai karakternya sendiri (bukan mode bantuan teknis).
 - Cara lanjut ngobrol: reply pesan terakhir Caca, tidak perlu ketik `/caca` lagi.
 - Di grup, Caca hanya aktif jika admin sudah mengaktifkannya dengan `/cacaa enable`.
-- `/ask` dan `/caca` memakai sistem AI Credit gabungan berbasis token. Setiap pengguna mendapat free tier 10 chat per hari untuk `/ask` dan `/caca` (kuota yang sama, habis dipakai bersama), dan kuota di-reset otomatis setiap 00:00 WIB. Setelah kuota harian habis, top-up lewat `/aitopup` atau `/buyai` (setiap pembelian otomatis mengaktifkan Premium sesuai durasi paket). Cek sisa credit, sisa free tier hari ini, dan status Premium lewat `/aisaldo`.
+- `/ask` dan `/caca` memakai sistem AI Credit gabungan berbasis token. Setiap pengguna mendapat free tier 15.000 credit per hari untuk `/ask` dan `/caca` (kuota yang sama, habis dipakai bersama sesuai pemakaian token), dan kuota di-reset otomatis setiap 00:00 WIB. Setelah kuota harian habis, top-up lewat `/aitopup` atau `/buyai` (setiap pembelian otomatis mengaktifkan Premium sesuai durasi paket). Cek sisa credit, sisa free tier hari ini, dan status Premium lewat `/aisaldo`.
 
 ## AI Baca & Buat File (Premium)
 - Khusus user Premium: `/ask` dan `/caca` bisa membaca dokumen yang dikirim user (file .txt, .md, .csv, .json, .xml, .pdf, .xlsx, .docx) dan menggunakannya sebagai konteks jawaban. Maksud baca dokumen juga dikenal sebagai file analysis, document reading, atau summarize file.

@@ -49,6 +49,15 @@ def fresh_db():
     bill._PRICING_CACHE = None
 
 
+def _free_cost_rows(user_id: int) -> int:
+    with bill.db_session(bill.DB_PATH) as con:
+        row = con.execute(
+            "SELECT COALESCE(SUM(cost_credits), 0) FROM caca_usage_logs WHERE user_id = ? AND is_billed = 0",
+            (user_id,),
+        ).fetchone()
+    return int(row[0] or 0)
+
+
 def make_paid_invoice(user_id: int, amount: int, base: int, bonus: int, total: int, days: int) -> str:
     short_id = f"t{int(time.time() * 1000) % 10**9}{user_id % 1000}"
     now = time.time()
@@ -572,25 +581,29 @@ fresh_db()
 premium.CACA_DB_PATH = os.path.join(_TMP_DIR, "test_premium2.sqlite3")
 premium.init_premium_db()
 
-check("free tier daily limit is 10", bill.FREE_CHAT_LIMIT == 10, str(bill.FREE_CHAT_LIMIT))
+check("free tier daily credit pool is 15000", bill.FREE_DAILY_CREDITS == 15000, str(bill.FREE_DAILY_CREDITS))
 
 trial_uid = 777001
 async def run_trial():
     turns = []
-    for _ in range(bill.FREE_CHAT_LIMIT):
+    for _ in range(3):
         t = await ai_credits.begin_turn(trial_uid)
         turns.append(t)
+        await ai_credits.settle_turn(t, chat_id=trial_uid, usage={"prompt_tokens": 5000, "completion_tokens": 250}, model="deepseek-v4.1-flash")
     denied = await ai_credits.begin_turn(trial_uid)
     return turns, denied
 
+per_chat = bill.calculate_credit_cost(5000, 250)
 turns, denied = asyncio.run(run_trial())
-check("free tier grants exactly 10 chats",
-      len(turns) == 10 and all(t.allowed and not t.billed and t.access == ai_credits.ACCESS_FREE_TIER for t in turns))
-check("free tier blocks the 11th chat",
+check("free tier serves chats until the credit pool is spent",
+      len(turns) == 3 and all(t.allowed and not t.billed and t.access == ai_credits.ACCESS_FREE_TIER for t in turns)
+      and bill.get_free_usage(trial_uid)["credits_used"] == 3 * per_chat
+      and bill.get_free_usage(trial_uid)["credits_remaining"] == 0)
+check("free tier blocks once the pool is spent",
       denied.denied and denied.access == ai_credits.ACCESS_DENIED)
 bal_exhausted = _balance_text(trial_uid)
 check("balance after free tier shows NO ACTIVE ACCESS",
-      "NO ACTIVE ACCESS" in bal_exhausted and "0/10" in bal_exhausted, bal_exhausted)
+      "NO ACTIVE ACCESS" in bal_exhausted and "0 / 15.000 cr" in bal_exhausted, bal_exhausted)
 
 make_paid_invoice(trial_uid, 10000, 1000000, 50000, 1050000, 14)
 check("AI credit purchase unlocks Premium", premium.is_premium(trial_uid) is True)
@@ -686,25 +699,26 @@ fresh_db()
 reset_uid = 777002
 today = bill.free_usage_date()
 yesterday = bill.free_usage_date(time.time() - 86400)
-for _ in range(10):
-    bill.consume_free_prompt(reset_uid)
-check("10 chats consumed today", bill.get_free_usage(reset_uid)["prompts_remaining"] == 0)
-check("11th chat refused same day", bill.consume_free_prompt(reset_uid) is False)
+check("begin_free_turn opens the daily pool", bill.begin_free_turn(reset_uid) is True)
+cost = bill.settle_free_usage(
+    user_id=reset_uid, usage_date=today, prompt_tokens=bill.FREE_DAILY_CREDITS,
+    completion_tokens=0, chat_id=reset_uid, model="deepseek-v4.1-flash",
+)
+check("settle_free_usage charges actual tokens", cost == bill.FREE_DAILY_CREDITS, str(cost))
+check("pool spent today", bill.get_free_usage(reset_uid)["credits_remaining"] == 0)
+check("next chat refused same day", bill.begin_free_turn(reset_uid) is False)
+check("usage log records the free cost", _free_cost_rows(reset_uid) == bill.FREE_DAILY_CREDITS)
 with bill.db_session(bill.DB_PATH) as con:
     con.execute("UPDATE ai_free_usage SET usage_date = ? WHERE user_id = ?", (yesterday, reset_uid))
     con.commit()
-check("new WIB day resets quota to 10",
-      bill.get_free_usage(reset_uid)["prompts_remaining"] == 10)
-check("consume works again after reset", bill.consume_free_prompt(reset_uid) is True)
+check("new WIB day resets pool to 15000",
+      bill.get_free_usage(reset_uid)["credits_remaining"] == 15000)
+check("chat works again after reset", bill.begin_free_turn(reset_uid) is True)
 check("usage recorded on today's date",
       bill.get_free_usage(reset_uid)["usage_date"] == today)
 check("resets_at is next WIB midnight",
       0 < bill.next_free_reset() - time.time() <= 86400,
       str(bill.next_free_reset() - time.time()))
-bill.refund_free_prompt(reset_uid, today)
-check("refund targets the turn's own date", bill.get_free_usage(reset_uid)["prompts_used"] == 0)
-bill.refund_free_prompt(reset_uid, yesterday)
-check("refund ignores a stale date", bill.get_free_usage(reset_uid)["prompts_used"] == 0)
 
 bill.reset_pricing()
 check("reset restores defaults",

@@ -249,12 +249,12 @@ def _packages_rich(user_id: int) -> tuple[str, str]:
         note_plain = "<i>You are the OWNER — you have unlimited free access. Top-up is optional for testing.</i>"
     else:
         note_rich = (
-            f"<aside>Free tier: <b>{free_usage['prompts_remaining']}/{free_usage['prompts_limit']}</b> "
-            f"chats left today, resetting at 00:00 WIB ({_tg_time(free_usage['resets_at'])}). "
+            f"<aside>Free tier today: <b>{_fmt_credits(free_usage['credits_remaining'])}</b> "
+            f"of {_fmt_credits(free_usage['credits_limit'])} credits left, resetting at 00:00 WIB ({_tg_time(free_usage['resets_at'])}). "
             "Select a package below to top up via QRIS.</aside>"
         )
         note_plain = (
-            f"<i>Free tier: {free_usage['prompts_remaining']}/{free_usage['prompts_limit']} chats left today "
+            f"<i>Free tier today: {_fmt_credits(free_usage['credits_remaining'])} of {_fmt_credits(free_usage['credits_limit'])} credits left "
             f"(resets {_fmt_wib(free_usage['resets_at'])}). Pick a package below to buy via QRIS.</i>"
         )
 
@@ -453,7 +453,7 @@ def _balance_rich(user_id: int) -> tuple[str, str]:
         credits_label = _fmt_credits(avail)
         if avail >= bill.MIN_CREDITS_TO_CHAT:
             status_label = "PAID CREDITS — ACTIVE"
-        elif free_usage["prompts_remaining"] > 0:
+        elif free_usage["credits_remaining"] >= bill.MIN_CREDITS_TO_CHAT:
             status_label = "FREE TIER — ACTIVE"
         else:
             status_label = "NO ACTIVE ACCESS"
@@ -470,7 +470,7 @@ def _balance_rich(user_id: int) -> tuple[str, str]:
     summary_rows = [
         ["Status", f"<code>{html.escape(status_label)}</code>"],
         ["Available Credits", f"<code>{html.escape(credits_label)}</code>"],
-        ["Free Tier Today", f"<code>{free_usage['prompts_remaining']}/{free_usage['prompts_limit']} chats left</code>"],
+        ["Free Tier Today", f"<code>{_fmt_credits(free_usage['credits_remaining'])} / {_fmt_credits(free_usage['credits_limit'])} cr left</code>"],
         ["Daily Reset", _tg_time(free_usage["resets_at"])],
         ["Premium Status", prem_rich],
     ]
@@ -493,7 +493,7 @@ def _balance_rich(user_id: int) -> tuple[str, str]:
         "",
         f"<b>Status:</b> <code>{status_label}</code>",
         f"<b>Available:</b> <code>{credits_label}</code>" + ("" if is_owner or free_mode else " credits"),
-        f"<b>Free tier today:</b> <code>{free_usage['prompts_remaining']}/{free_usage['prompts_limit']} chats left</code>",
+        f"<b>Free tier today:</b> <code>{_fmt_credits(free_usage['credits_remaining'])} / {_fmt_credits(free_usage['credits_limit'])} cr left</code>",
         f"<b>Daily reset:</b> {_fmt_wib(free_usage['resets_at'])}",
         f"<b>Premium:</b> {prem_plain}",
     ]
@@ -533,8 +533,8 @@ def _balance_rich(user_id: int) -> tuple[str, str]:
             msg_note = "No purchased credit lots. Owner access does not need any."
         elif free_mode:
             msg_note = "No purchased credit lots. Free access is currently active."
-        elif free_usage["prompts_remaining"] > 0:
-            msg_note = "No purchased credit lots yet. Your free tier still covers a few chats each day."
+        elif free_usage["credits_remaining"] >= bill.MIN_CREDITS_TO_CHAT:
+            msg_note = "No purchased credit lots yet. Your daily free credits still cover a few chats."
         else:
             msg_note = "No active credit and today's free tier is used up. Top up or come back after 00:00 WIB."
         rich.append(f"<p><i>{html.escape(msg_note)}</i></p>")
@@ -569,9 +569,9 @@ async def reply_no_credit(context: ContextTypes.DEFAULT_TYPE, msg, *, source: st
     uid = msg.from_user.id
     total_expired = 0
     free_usage = {
-        "prompts_used": bill.FREE_CHAT_LIMIT,
-        "prompts_limit": bill.FREE_CHAT_LIMIT,
-        "prompts_remaining": 0,
+        "credits_used": bill.FREE_DAILY_CREDITS,
+        "credits_limit": bill.FREE_DAILY_CREDITS,
+        "credits_remaining": 0,
         "resets_at": bill.next_free_reset(),
     }
     try:
@@ -582,7 +582,7 @@ async def reply_no_credit(context: ContextTypes.DEFAULT_TYPE, msg, *, source: st
         log.warning("Balance read for no-credit notice failed | err=%r", e)
 
     rows = [
-        ["Free Tier Today", f"<code>{free_usage['prompts_remaining']}/{free_usage['prompts_limit']} chats left</code>"],
+        ["Free Tier Today", f"<code>{_fmt_credits(free_usage['credits_remaining'])} / {_fmt_credits(free_usage['credits_limit'])} cr left</code>"],
         ["Daily Reset", _tg_time(free_usage["resets_at"])],
         ["Active Credits", "<code>0</code>"],
     ]
@@ -591,12 +591,12 @@ async def reply_no_credit(context: ContextTypes.DEFAULT_TYPE, msg, *, source: st
     rows.append(["Top-Up Bonus", "<b>Includes Premium for package validity</b>"])
 
     title = "AI Credit Exhausted"
-    reset_note = f"Daily free tier resets at 00:00 WIB ({_fmt_wib(free_usage['resets_at'])})."
+    reset_note = f"Daily free credits reset at 00:00 WIB ({_fmt_wib(free_usage['resets_at'])})."
     lead = (
-        f"Today's free tier chats and your Caca credits are used up. {reset_note} "
+        f"Today's free credits and your Caca credits are used up. {reset_note} "
         "Top up via QRIS to keep going now."
         if source == "caca"
-        else f"Today's free tier chats and your AI credits are used up. {reset_note} "
+        else f"Today's free credits and your AI credits are used up. {reset_note} "
         "Top up via QRIS to keep using /ask and /caca now."
     )
     rich = (
@@ -612,7 +612,7 @@ async def reply_no_credit(context: ContextTypes.DEFAULT_TYPE, msg, *, source: st
         "",
         html.escape(lead),
         "",
-        f"• <b>Free tier today:</b> <code>{free_usage['prompts_remaining']}/{free_usage['prompts_limit']}</code>",
+        f"• <b>Free credits today:</b> <code>{_fmt_credits(free_usage['credits_remaining'])} / {_fmt_credits(free_usage['credits_limit'])} left</code>",
         f"• <b>Daily reset:</b> {_fmt_wib(free_usage['resets_at'])}",
     ]
     if total_expired:
