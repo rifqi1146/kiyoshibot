@@ -14,6 +14,15 @@ Cek daftar lengkap lewat `/premiumbenefit`:
 - Akses fitur Manga 18+ (`/manga nh <judul>`).
 - Akses mengubah 8 persona AI Caca via `/mode`.
 
+## Fitur Dewasa (Konten 18+ / NSFW)
+Semua fitur dewasa di bot ini terkunci untuk pengguna Premium:
+- Explorer 18+: `/nekopoi`, `/simontok`, `/punish`, `/cosxplay`, `/lendirqu`.
+- Downloader situs dewasa via `/dl <url>` — scraper khusus per situs (sebagian dengan pemilih resolusi): SpankBang (picker 4K/1080p/720p/480p/320p/240p), ThisVid (video satuan & playlist), DarknessPorn, FemdomVC, BDSMLust, AsianGirlPorn, Heavy-R, Cosplaytele, Nekopoi, Simontok, PunishWorld, CosXplay, LendirQu/Becekku (WP-Script), Bunkr, Pawchive.
+- Tube dewasa generik via `/dl <url>`: PornHub, XVideos, XNXX, XHamster, EPorner, RedTube, YouPorn, dan belasan situs bokep Indo mirror lain (bokepindoh, lordbokep, viralbocil, dll). Daftar lengkap semua domain yang di-gate Premium ada di `/premiumbenefit`.
+- Gate otomatis X/Twitter dan Reddit: media yang ditandai sensitif platform hanya bisa didownload Premium; konten normal tetap gratis untuk semua user.
+- Manga 18+: `/manga nh <judul>`.
+- Di grup, semua fitur dewasa di atas juga mensyaratkan grup mengaktifkan `/nsfw enable` (oleh admin grup); di chat privat langsung bisa tanpa setting. `/spoiler enable` membuat media premium terkirim dengan blur Telegram.
+
 ## Beli Premium Otomatis via QRIS (/buypremium)
 - Ketik `/buypremium` di chat bot atau grup; bot akan mengirim tautan menuju Private Message (PM).
 - Bot akan menerbitkan QRIS dinamis lokal dalam hitungan detik (integrasi Kiyoshi Payment QRIS Gateway).

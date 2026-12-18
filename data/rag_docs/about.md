@@ -16,8 +16,8 @@ KiyoshiBot adalah bot Telegram multifungsi buatan @HirohitoKiyoshi yang dirancan
 
 ## Perintah Dasar & Bantuan
 - `/help`: Buka menu bantuan interaktif lengkap dengan tombol navigasi kategori fitur.
-- `/menu`: Buka menu utama bot.
-- `/start`: Cek status aktif bot dan sapaan awal.
+- `/menu`: Sama seperti `/help`, membuka menu bantuan utama bot.
+- `/start`: Sapaan awal bot, sekaligus dipakai sebagai deep link: `/start vps` dan `/start myvps` langsung membuka menu VPS di PM, `/start buypremium` membuka pembelian Premium, `/start rmblacklistme` membuka pembayaran hapus blacklist, dan `/start verify_<token>` dipakai member baru grup untuk menyelesaikan verifikasi welcome.
 - `/ping`: Cek kecepatan respon dan latensi bot dalam milidetik.
 
 - `/donate`: Info donasi sukarela untuk mendukung operasional server bot.

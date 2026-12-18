@@ -8,7 +8,7 @@ Kumpulan fitur permainan interaktif dan kuis seru untuk menghidupkan suasana gru
 - `/quiz`: Kuis pilihan ganda acak (Trivia). Jawab dengan menekan tombol jawaban yang benar.
 
 ## Interaksi & Sosial
-- `/ship`: Pasangkan dua member grup secara acak jadi pasangan couple seru-seruan.
+- `/ship`: Pasangkan dua member grup jadi pasangan couple seru-seruan — reply pesan seseorang untuk memasangkannya, atau tanpa reply untuk pasangan acak.
 - `/quoteanime`: Kirim kutipan anime random yang bisa jadi mood booster atau bahan diskusi.
 - `/waifu`: Kirim gambar waifu anime random berkualitas tinggi.
 - `/share`: Bagikan media ke orang lain secara anonim lewat deep-link (reply media dengan command ini).

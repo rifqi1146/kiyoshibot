@@ -4,9 +4,7 @@ Perintah pengaturan grup dan moderasi. Hanya dapat digunakan oleh Admin grup ata
 
 ## Pengaturan Fitur Grup
 - `/asupann enable|disable|status`: Aktifkan/matikan fitur kirim asupan otomatis di grup.
-- `/autodel enable|disable|status`: Hapus otomatis pesan asupan setelah dikirim (agar grup tidak kotor).
-- `/autodl enable|disable|status`: Deteksi dan auto-download setiap link yang dikirim anggota.
-- `/cacaa enable|disable|status`: Aktifkan/matikan chatbot Caca untuk merespon semua obrolan di grup.
+- `/autodel enable|disable|status`: Hapus otomatis pesan asupan setelah 30 menit tanpa aktivitas, agar grup tidak kotor menumpuk asupan lama. Timer mulai saat asupan dikirim dan di-reset setiap tombol Next diklik, jadi pesan terhapus 30 menit sejak aktivitas terakhir. Saat sesi berakhir bot mengirim pemberitahuan "Asupan Closed" yang ikut terhapus 15 detik kemudian. Hanya berlaku di grup dan hanya admin/owner yang bisa mengubah.
 - `/autodl enable|disable|status`: Deteksi dan auto-download setiap link yang dikirim anggota.
 - `/cacaa enable|disable|status`: Aktifkan/matikan chatbot Caca untuk merespon semua obrolan di grup.
 - `/wlc enable|disable|status`: Aktifkan/matikan pesan sambutan (welcome message) untuk member baru.
@@ -16,12 +14,14 @@ Perintah pengaturan grup dan moderasi. Hanya dapat digunakan oleh Admin grup ata
 - `/nsfw disable`: Matikan izin konten dewasa di grup.
 - `/nsfw status`: Cek status aktif/tidaknya NSFW di grup.
 - `/nsfw list`: Tampilkan daftar grup yang mengaktifkan NSFW (khusus admin/owner).
-- Catatan: NSFW hanya berlaku untuk pengguna Premium dan wajib diaktifkan di grup. Di chat privat tidak perlu. Perintahnya `enable` / `disable` — BUKAN `on` / `off`.
+- Cara aktifin: di dalam grup ketik `/nsfw enable` (matiin pakai `/nsfw disable`, cek status `/nsfw status`). Perintahnya `enable` / `disable` — BUKAN `on` / `off`.
+- Toggle ini hanya bisa diubah admin grup atau owner bot, dan hanya berlaku di grup. Yang wajib Premium adalah pengguna yang mengunduh konten dewasanya; toggle grupnya sendiri bebas. Di chat privat tidak perlu setting ini sama sekali.
 
 ## Pengaturan Spoiler (/spoiler)
 - `/spoiler enable`: Kirim media premium/NSFW dengan efek blur (spoiler) Telegram.
 - `/spoiler disable`: Kirim media premium/NSFW secara normal (tanpa blur).
 - `/spoiler status`: Cek status spoiler di grup.
+- Toggle hanya bisa diubah admin grup/owner bot dan hanya berlaku di grup. Efek blur hanya memengaruhi media dari domain premium yang dikirim sebagai foto/video.
 
 ## Moderasi Anggota
 - Durasi yang didukung: `10m`/`30 menit`, `2h`/`5 jam`, `3d`/`2 hari`, `2w`/`3 minggu`, `2mo`/`2 bulan`, `1y`/`1 tahun`, termasuk bentuk `sebulan`/`setahun`/`seminggu`/`sehari`/`sejam`. Tanpa durasi = permanen. Batas Telegram 1 tahun (366 hari) — minta lebih dari itu otomatis dipotong ke 1 tahun.
@@ -57,5 +57,3 @@ Di grup, Caca dan /ask bisa menjalankan aksi moderasi langsung tanpa command sla
   - **Music Format**: `FLAC` atau `MP3`.
   - **TikTok Slideshow**: `Ask` / `Images` / `Video` / `Audio Only`.
   - **Silent Download**: unduh tanpa pesan progres berkala.
-- `/uploadengine`: Pilih mesin upload file (MTProto / Pyrofork) untuk downloader.
-- `/fasttelethon`: Aktifkan/matikan engine upload cepat FastTelethon.

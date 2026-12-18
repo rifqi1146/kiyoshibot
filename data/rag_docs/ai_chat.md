@@ -20,9 +20,9 @@ KiyoshiBot dilengkapi beberapa model AI canggih yang bisa diajak ngobrol, tanya 
 - Di grup, Caca hanya aktif jika admin sudah mengaktifkannya dengan `/cacaa enable`.
 
 ## AI Baca & Buat File (Premium)
-- Khusus user Premium: `/ask` dan `/caca` bisa membaca dokumen yang dikirim user (file .txt, .md, .csv, .json, .xml, .pdf, .xlsx, .docx) dan menggunakannya sebagai konteks jawaban. Maksud baca dokumen juga dikenal sebagai file analysis, document reading, atau summarize file.
+- Khusus user Premium: `/ask` dan `/caca` bisa membaca dokumen yang dikirim user (file .txt, .md, .csv, .tsv, .json, .log, .xml, .yml/.yaml, .ini, .py, .js, .ts, .html/.htm, .pdf, .xlsx, .docx) dan menggunakannya sebagai konteks jawaban. Maksud baca dokumen juga dikenal sebagai file analysis, document reading, atau summarize file.
 - Cara pakai: kirim file dengan caption `/ask <pertanyaan soal file>` atau `/caca <teks>`, atau reply pesan bot sambil mengirim file.
-- Khusus user Premium: `/ask` dan `/caca` juga bisa membuat dokumen unduhan (md, txt, csv, xlsx, pdf, docx) langsung dari chat ketika jawabannya lebih berguna sebagai file — misalnya tabel panjang atau laporan. File dikirim otomatis sebagai lampiran setelah jawaban, maks 3 file per jawaban.
+- Khusus user Premium: `/ask` dan `/caca` juga bisa membuat dokumen unduhan (md, markdown, txt, log, csv, tsv, json, xml, yml, yaml, ini, html, htm, py, js, ts, xlsx, pdf, docx) langsung dari chat ketika jawabannya lebih berguna sebagai file — misalnya tabel panjang atau laporan. File dikirim otomatis sebagai lampiran setelah jawaban, maks 3 file per jawaban.
 - Pengguna free tier / tanpa Premium tidak bisa baca atau buat file lewat AI; file akan ditolak dengan pesan upgrade Premium.
 - Kata kunci terkait fitur ini: buat excel, buat pdf, buat file, dokumen, lampiran, ringkas file, baca file, download file.
 
