@@ -47,12 +47,13 @@ BOT_INTENT_KEYWORDS = {
     "nsfw", "spoiler", "autodl", "autodel", "asupann", "cacaa", "silent",
     "caca", "mode", "persona", "ask", "groq", "gemini", "ai",
     "credit", "credits", "kredit", "saldo", "topup", "top", "up",
-    "aitopup", "buyai", "aisaldo", "aiadmin", "addcredit", "freeai", "free", "trial",
+    "aitopup", "buyai", "aisaldo", "aiadmin", "addcredit", "freeai", "free",
     "quotly", "quote", "sticker", "stiker", "kang", "getsticker",
     "music", "lagu", "mp3", "anime", "drakor", "drakorid", "moviebox", "film",
     "anichin", "donghua", "manga", "manhwa", "mangadex", "maid", "nhentai",
-    "nekopoi", "simontok", "punish", "becekku",
+    "nekopoi", "simontok", "punish",
     "lendirqu", "cosxplay", "bunkr", "pawchive", "darknessporn", "femdomvc",
+    "spankbang", "thisvid", "inline",
     "cosplaytele", "heavyr", "bdsmlust", "asiangirl",
     "instagram", "igstory", "igstalk", "tiktok", "douyin",
     "youtube", "twitter", "facebook", "reddit", "pinterest", "threads", "asupan",
@@ -79,6 +80,46 @@ BOT_INTENT_PHRASES = (
 _FTS_DB: sqlite3.Connection | None = None
 _FTS_LOCK = asyncio.Lock()
 _BM25_THRESHOLD = -0.40
+_OWNER_ONLY_COMMANDS = {
+    "addawsaccount", "addcredit", "addsudo", "aiadmin", "aiprice", "autobackup",
+    "backup", "blacklist", "broadcast", "cookies", "delawsaccount", "freeai",
+    "groups", "helpowner", "premium", "reboot", "reload", "restart", "restore",
+    "rmsudo", "setsearch", "stats", "sudolist", "update", "vpsadmin", "vpsgrant",
+    "vpsinfo", "vpslist", "vpsprice", "vpsrenew", "vpsstats", "vpsterminate",
+}
+_Q_ALIAS_RE = re.compile(r"^(?:q|qi|qs)\d+r?$")
+
+
+def _registry_roster() -> str:
+    try:
+        from handlers.commands import COMMAND_HANDLERS
+    except Exception as e:
+        log.warning("RAG registry roster import failed | err=%r", e)
+        return ""
+    names: list[str] = []
+    seen: set[str] = set()
+    for entry in COMMAND_HANDLERS:
+        raw = entry[0]
+        for name in raw if isinstance(raw, (list, tuple)) else [raw]:
+            key = str(name).lower()
+            if key in seen or key in _OWNER_ONLY_COMMANDS or _Q_ALIAS_RE.match(key):
+                continue
+            seen.add(key)
+            names.append(f"/{key}")
+    return "Daftar command KiyoshiBot: " + ", ".join(names) if names else ""
+
+
+def _docs_roster(documents: Sequence[dict | str]) -> str:
+    seen: set[str] = set()
+    names: list[str] = []
+    for doc in documents or []:
+        content = str(doc.get("content") or "") if isinstance(doc, dict) else str(doc or "")
+        for m in re.findall(r"`(/[a-z0-9_]+)", content, re.IGNORECASE):
+            key = m.lower()
+            if key not in seen:
+                seen.add(key)
+                names.append(m)
+    return "Daftar command KiyoshiBot: " + ", ".join(names) if names else ""
 _CACHED_ROSTER = ""
 
 
@@ -126,12 +167,7 @@ def index_documents(documents: Sequence[dict | str]) -> int:
         count += 1
 
     db.commit()
-    try:
-        from .catalog import build_command_roster
-        _CACHED_ROSTER = build_command_roster([d if isinstance(d, dict) else {"content": str(d)} for d in documents])
-    except Exception as e:
-        log.warning("RAG command roster build failed | err=%r", e)
-        _CACHED_ROSTER = ""
+    _CACHED_ROSTER = _registry_roster() or _docs_roster(documents)
     log.info("RAG FTS5 index rebuilt | count=%d", count)
     return count
 

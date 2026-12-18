@@ -7,7 +7,7 @@ KiyoshiBot menyediakan fitur unduh video, audio, gambar, dan galeri otomatis dar
 - `/dl <url> --details`: Unduh media langsung beserta metadata lengkap postingan (TikTok, Instagram, X/Twitter, Reddit, Pinterest, Threads) sebagai caption Rich Message dalam satu pesan.
 - Auto-Download: Jika fitur `/autodl enable` aktif di grup, cukup kirim link langsung tanpa mengetik `/dl` (tambahkan `--details` pada link TikTok, Instagram, X, Reddit, Pinterest, atau Threads untuk mengirim media beserta metadata lengkap).
 - Batch Download: Kirim 2-5 link sekaligus dalam satu pesan untuk download otomatis sebagai satu album.
-- Inline Download (`@bot <url>`): Unduh media langsung dari chat mana pun tanpa bot harus bergabung ke grup, mendukung Video, MP3, `--details`, pemilih resolusi, serta slideshow album Rich Message dengan format identik seperti download biasa.
+- Inline Download (`@bot <url>`): Unduh media langsung dari chat mana pun tanpa bot harus bergabung ke grup, tanpa perlu `/start` — ketik `@usernamebot <url>` lalu pilih Video, MP3, `--details`, atau resolusi. Mendukung slideshow album Rich Message dengan format identik seperti download biasa. Domain premium dan konten NSFW hanya bisa lewat inline dari chat privat, dan tombol hasil tidak bisa dipakai pengguna lain.
 - `/asupan`: Kirim video acak FYP TikTok (khusus chat/grup yang mengaktifkan `/asupann enable`).
 
 ## Flag --details (Media + Metadata Lengkap)
@@ -36,7 +36,7 @@ KiyoshiBot menyediakan fitur unduh video, audio, gambar, dan galeri otomatis dar
 Selain konten dewasa otomatis di sosmed, ada juga domain khusus dewasa yang hanya bisa diakses pengguna Premium (dan wajib NSFW aktif di grup). Daftar domain lengkap bisa dilihat lewat `/premiumbenefit`.
 
 ## Downloader Situs Dewasa (Premium + NSFW)
-- Domain seperti PornHub, XVideos, XNXX, Nekopoi, Simontok, PunishWorld, CosXplay, Becekku, LendirQu, Bunkr, DarknessPorn, FemdomVC, BDSMLust, AsianGirl, Heavy-R, Cosplaytele, Pawchive hanya untuk pengguna Premium.
+- Domain seperti PornHub, XVideos, XNXX, Nekopoi, Simontok, PunishWorld, CosXplay, Becekku, LendirQu, Bunkr, DarknessPorn, FemdomVC, BDSMLust, AsianGirl, Heavy-R, Cosplaytele, SpankBang, ThisVid, Pawchive hanya untuk pengguna Premium.
 
 ## Downloader Asia & Moviebox (Premium tanpa NSFW)
 - `/drakorid`: Browse dan download Drama Korea, China, dan Film Asia dari situs Drakor.id.

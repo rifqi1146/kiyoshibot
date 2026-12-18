@@ -43,7 +43,7 @@ Detail layanan:
 - `/nobg`: Hapus latar belakang foto secara otomatis (kirim/reply foto dengan `/nobg`).
 - `/aidetect`: Deteksi apakah suatu gambar dibuat oleh generator AI (reply foto).
 - `/aitext <teks>`: Deteksi probabilitas apakah sebuah teks ditulis oleh AI atau manusia.
-- `/q [N] [r] [warna]`: Buat quote sticker Quotly dari pesan chat. Mendukung jumlah `1` sampai `10` pesan ke depan, `-N` (pesan ke belakang), reply context `r`, dan warna latar/hex/gradasi.
+- `/q [N] [r] [warna]`: Buat stiker quote Quotly dari pesan chat. Mendukung jumlah `1` sampai `10` pesan ke depan, `-N` (pesan ke belakang), reply context `r`, dan warna latar/hex/gradasi.
 - `/qi [N] [r] [warna]`: Buat quote dalam format gambar wallpaper PNG resolusi tinggi.
 - `/qs [N] [r] [warna]`: Buat quote dalam format 9:16 untuk story Instagram/WhatsApp.
 - `/kang`: Tambahkan sticker orang lain ke sticker pack pribadi milik Anda di bot (reply sticker).

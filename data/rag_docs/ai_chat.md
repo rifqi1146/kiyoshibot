@@ -8,6 +8,8 @@ KiyoshiBot dilengkapi beberapa model AI canggih yang bisa diajak ngobrol, tanya 
 - Cara lanjut chat: reply pesan terakhir bot (untuk `/ask` dan `/groq`), tidak perlu ketik command lagi.
 - Konteks asli: tanggal dan waktu (WIB) selalu disuntik ke AI, jadi bot tahu hari ini tanggal berapa.
 - Bot ini 100% BEBAS IKLAN. AI tidak akan pernah menawarkan iklan, sponsor, atau link promo pihak ketiga.
+- Sistem AI Credit gabungan: `/ask` dan `/caca` berbagi satu pool credit berbasis token. Setiap pengguna mendapat free tier 15.000 credit per hari untuk `/ask` dan `/caca` (kuota yang sama, habis dipakai bersama sesuai pemakaian token), dan kuota di-reset otomatis setiap 00:00 WIB. Setelah kuota harian habis, top-up lewat `/aitopup` atau `/buyai` (setiap pembelian otomatis mengaktifkan Premium sesuai durasi paket). Cek sisa credit dan sisa free tier hari ini lewat `/aisaldo`.
+- Pembayaran via QRIS otomatis. Setiap top-up memiliki masa berlaku (7-30 hari) per transaksi (multi-lot FEFO).
 
 ## Caca Chatbot (Roleplay)
 - `/caca <teks>`: Ngobrol dengan Caca, chatbot roleplay bergaya manja, playful, dan menyenangkan.
@@ -16,7 +18,6 @@ KiyoshiBot dilengkapi beberapa model AI canggih yang bisa diajak ngobrol, tanya 
 - Caca juga tahu fitur-fitur KiyoshiBot. Kalau ditanya soal fitur bot, Caca menjawab sesuai karakternya sendiri (bukan mode bantuan teknis).
 - Cara lanjut ngobrol: reply pesan terakhir Caca, tidak perlu ketik `/caca` lagi.
 - Di grup, Caca hanya aktif jika admin sudah mengaktifkannya dengan `/cacaa enable`.
-- `/ask` dan `/caca` memakai sistem AI Credit gabungan berbasis token. Setiap pengguna mendapat free tier 15.000 credit per hari untuk `/ask` dan `/caca` (kuota yang sama, habis dipakai bersama sesuai pemakaian token), dan kuota di-reset otomatis setiap 00:00 WIB. Setelah kuota harian habis, top-up lewat `/aitopup` atau `/buyai` (setiap pembelian otomatis mengaktifkan Premium sesuai durasi paket). Cek sisa credit, sisa free tier hari ini, dan status Premium lewat `/aisaldo`.
 
 ## AI Baca & Buat File (Premium)
 - Khusus user Premium: `/ask` dan `/caca` bisa membaca dokumen yang dikirim user (file .txt, .md, .csv, .json, .xml, .pdf, .xlsx, .docx) dan menggunakannya sebagai konteks jawaban. Maksud baca dokumen juga dikenal sebagai file analysis, document reading, atau summarize file.
@@ -33,7 +34,6 @@ KiyoshiBot dilengkapi beberapa model AI canggih yang bisa diajak ngobrol, tanya 
 - Target bisa `@username`, user_id, atau reply pesan anggota. Kalau tidak menyebut siapa, sistem pakai anggota yang di-reply atau target terakhir di grup itu.
 - Kalau tool aktif, Caca TIDAK menyuruh user mengetik command slash sendiri — permintaan langsung dieksekusi lalu dikonfirmasi dengan gaya Caca.
 - Admin grup, sudo, owner bot, dan bot sendiri tidak bisa di-mute/ban/kick.
-- Pembayaran via QRIS otomatis. Setiap top-up memiliki masa berlaku (7-30 hari) per transaksi (multi-lot FEFO).
 
 ## Ganti Persona Caca (/mode)
 Fitur ini terbuka untuk pengguna yang masih punya free tier hari ini atau saldo AI Credit aktif (atau saat akses AI gratis sedang aktif). Mengubah kepribadian Caca:

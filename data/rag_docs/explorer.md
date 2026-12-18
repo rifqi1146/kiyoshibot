@@ -23,3 +23,5 @@ Selain menu explorer di atas, link video dari situs dewasa berikut dapat langsun
 - Heavy-R (`heavy-r.com`): Video fetish & extreme MP4/HLS.
 - Cosplaytele (`cosplaytele.com`): Galeri foto cosplay HD dan video Cossora HLS.
 - AsianGirlPorn (`asiangirl.porn`): Video Asia HLS paralel dekripsi AES.
+- SpankBang (`spankbang.com`, `spankbang.party`): Video dewasa dengan pemilih resolusi 4K/1080p/720p/480p/320p/240p lewat `/dl <url>` (termasuk silent download dan auto-download).
+- ThisVid (`thisvid.com`): Video dan playlist dewasa (`/playlist/<id>/video/<slug>`) lewat `/dl <url>`, resolusi via picker.

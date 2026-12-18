@@ -1,6 +1,17 @@
 import re
 
 
+def _title_with_commands(title: str, content: str) -> str:
+    cmds: list[str] = []
+    for m in re.findall(r"(/[\w]+)", content):
+        c = m.lower()
+        if c not in cmds:
+            cmds.append(c)
+        if len(cmds) >= 6:
+            break
+    return f"{title} {' '.join(cmds)}" if cmds else title
+
+
 def chunk_markdown(doc_id: str, title: str, text: str, max_chunk_chars: int = 600) -> list[dict]:
     lines = text.splitlines()
     sections = []
@@ -30,31 +41,40 @@ def chunk_markdown(doc_id: str, title: str, text: str, max_chunk_chars: int = 60
         if len(content) <= max_chunk_chars:
             chunks.append({
                 "id": f"{doc_id}_{idx}",
-                "title": sec_title,
+                "title": _title_with_commands(sec_title, content),
                 "content": content,
             })
         else:
-            paragraphs = content.split("\n\n")
-            buf = []
+            units: list[str] = []
+            for line in content.splitlines():
+                if re.match(r"\s*[-*]\s+", line) and units:
+                    units.append(line)
+                elif units:
+                    units[-1] += "\n" + line
+                else:
+                    units.append(line)
+            buf: list[str] = []
             sub_idx = 0
-            for p in paragraphs:
-                p_str = p.strip()
-                if not p_str:
+            for unit in units:
+                unit = unit.strip()
+                if not unit:
                     continue
-                if sum(len(x) for x in buf) + len(p_str) > max_chunk_chars and buf:
+                if buf and sum(len(x) for x in buf) + len(unit) > max_chunk_chars:
+                    joined = "\n".join(buf).strip()
                     chunks.append({
                         "id": f"{doc_id}_{idx}_{sub_idx}",
-                        "title": sec_title,
-                        "content": "\n\n".join(buf).strip(),
+                        "title": _title_with_commands(sec_title, joined),
+                        "content": joined,
                     })
                     sub_idx += 1
                     buf = []
-                buf.append(p_str)
+                buf.append(unit)
             if buf:
+                joined = "\n".join(buf).strip()
                 chunks.append({
                     "id": f"{doc_id}_{idx}_{sub_idx}",
-                    "title": sec_title,
-                    "content": "\n\n".join(buf).strip(),
+                    "title": _title_with_commands(sec_title, joined),
+                    "content": joined,
                 })
 
     return chunks
