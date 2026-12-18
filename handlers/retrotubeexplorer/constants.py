@@ -1,18 +1,5 @@
 
 SITES = {
-    "becekku": {
-        "label": "Becekku",
-        "prefix": "bq",
-        "base": "https://becekku.club",
-        "gate_url": "https://becekku.club/",
-        "example": "/becekku bocil",
-        "fallback_categories": (
-            {"slug": "bokep-bocil", "name": "Bokep Bocil"},
-            {"slug": "indo-viral", "name": "Indo Viral"},
-            {"slug": "chindo-viral", "name": "Chindo Viral"},
-            {"slug": "bokep-hijab", "name": "Bokep Hijab"},
-        ),
-    },
     "lendirqu": {
         "label": "LendirQu",
         "prefix": "lq",

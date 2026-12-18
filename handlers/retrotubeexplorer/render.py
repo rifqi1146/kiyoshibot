@@ -12,7 +12,7 @@ from .constants import (
 )
 from .state import get_categories_cache, get_tags_cache
 
-COMMANDS = {"bq": "becekku", "lq": "lendirqu"}
+COMMANDS = {"lq": "lendirqu"}
 
 
 def menu_markup(prefix: str) -> InlineKeyboardMarkup:

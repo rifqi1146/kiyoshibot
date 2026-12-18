@@ -14,7 +14,6 @@ Fitur explorer konten dewasa hanya dapat diakses oleh pengguna Premium. Jika dig
 - `/simontok`: Search, browse kategori genre, dan unduh Bokep Indo, JAV Sub Indo, dan Film Semi dari Simontok.
 - `/punish`: Search & browse video BDSM, Femdom, Fetish dari PunishWorld (126 kategori, 900+ tag, pilihan kualitas High/Low).
 - `/cosxplay`: Search & browse video cosplay porn dan model cosplay dari CosXplay (176 kategori, 42 model).
-- `/becekku`: Explorer video dari Becekku (filter latest, most viewed, pencarian judul, ratusan tag & kategori).
 - `/lendirqu`: Explorer video dari LendirQu (latest, most viewed, kategori, tag, dan direct MP4 download).
 
 ## Situs Dewasa Direct Download (/dl)

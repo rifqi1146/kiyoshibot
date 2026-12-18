@@ -152,7 +152,6 @@ HELP_TEXT = {
         "- `/nekopoi`: Browse Nekopoi video catalog (Premium)\n"
         "- `/simontok`: Browse Simontok video catalog (Premium)\n"
         "- `/punish`: Browse PunishWorld video catalog (Premium)\n"
-        "- `/becekku`: Browse Becekku video catalog (Premium)\n"
         "- `/lendirqu`: Browse LendirQu video catalog (Premium)\n"
         "- `/cosxplay`: Browse CosXplay video catalog (Premium)"
     ),

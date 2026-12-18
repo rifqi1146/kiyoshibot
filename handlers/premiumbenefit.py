@@ -23,7 +23,6 @@ BENEFITS = (
             ("/punish", "Browse, search and download from PunishWorld."),
             ("/cosxplay", "Browse, search and download from CosXplay."),
             ("/lendirqu", "Browse, search and download from LendirQu."),
-            ("/becekku", "Browse, search and download from Becekku."),
             ("/simontok", "Browse, search and download from Simontok."),
             ("/drakorid", "Search and browse Korean dramas on Drakor.id."),
             ("/moviebox", "Browse, search and download movies & TV series from MovieBox."),

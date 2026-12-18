@@ -85,7 +85,6 @@ download:
 | `/punish` | PunishWorld (126 categories, 900+ tags) | Premium + NSFW |
 | `/simontok` | Simontok (7 curated sections, 16 genres) | Premium + NSFW |
 | `/cosxplay` | CosXplay (176 categories, cosplay models, tags) | Premium + NSFW |
-| `/becekku` | Becekku (WP-Script browse, categories, tags) | Premium + NSFW |
 | `/lendirqu` | LendirQu (same engine, separate site) | Premium + NSFW |
 | `/drakorid` | Drakor.id Asian drama with episode picker | Premium |
 | `/firmware` | Xiaomi/Redmi/POCO HyperOS & MIUI ROM archive | Free |
@@ -548,7 +547,7 @@ Each follows the same file set: `constants.py`, `state.py`, `scraper.py`,
 | `punishworld/` | `/punish` | `pw:` | punishworld.com | 5/page, 100 max, 126 categories |
 | `simontok/` | `/simontok` | `sm:` | simontok.study | 5/page, 100 max |
 | `cosxplay/` | `/cosxplay` | `cx:` | cosxplay.com | 5/page, 100 max, 176 categories |
-| `retrotubeexplorer/` | `/becekku`, `/lendirqu` | `bq:`, `lq:` | two WP-Script sites | 5/page, 100 max |
+| `retrotubeexplorer/` | `/lendirqu` | `lq:` | one WP-Script site | 5/page, 100 max |
 | `drakor/` | `/drakorid` | `dk:` | drakorid.co | 5/page, 100 max |
 | `firmware/` | `/firmware` | `fw:` | xmfirmwareupdater.com | 20/page, 200 max |
 
@@ -845,12 +844,12 @@ priority is Streampoi HLS → Pixeldrain → Mp4Upload → DoodStream, each fill
 only the resolutions the previous source lacks. Shortener hosts that return 5xx
 are fast-failed and dropped so a dead link cannot shadow a live one.
 
-### `/punish`, `/simontok`, `/cosxplay`, `/becekku`, `/lendirqu`
+### `/punish`, `/simontok`, `/cosxplay`, `/lendirqu`
 
 WP-Script-family and custom card parsers. Categories carry full nested paths
 (`19621-uniform/13908-maid`) which requires a path-shaped regex, not an
 `id`/`slug` split. `/punish` exposes 126 categories, `/cosxplay` 176, with
-model and tag pickers alongside. All five render listings through the shared
+model and tag pickers alongside. All four render listings through the shared
 search helper with a dynamic back button that returns to the exact picker page.
 
 `/simontok` uses AES-256-GCM player decryption with a one-time nonce from

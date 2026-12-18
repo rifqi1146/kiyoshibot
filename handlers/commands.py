@@ -44,7 +44,7 @@ from handlers.networking import whoisdomain_cmd, ip_cmd, domain_cmd, net_cmd
 from handlers.nobg import nobg_cmd
 from handlers.nsfw import nsfw_cmd
 from handlers.spoiler import spoiler_cmd
-from handlers.retrotubeexplorer import lendirqu_cmd, becekku_cmd
+from handlers.retrotubeexplorer import lendirqu_cmd
 from handlers.nekopoi import nekopoi_cmd
 from handlers.premiumbenefit import premiumbenefit_cmd
 from handlers.punishworld import punish_cmd
@@ -170,7 +170,6 @@ COMMAND_HANDLERS = [
     ("kurs", kurs_cmd, False),
     ("manga", manga_cmd, False),
     ("lendirqu", lendirqu_cmd, False),
-    ("becekku", becekku_cmd, False),
     ("nekopoi", nekopoi_cmd, False),
     ("punish", punish_cmd, False),
     ("cosxplay", cosxplay_cmd, False),

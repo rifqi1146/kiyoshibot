@@ -292,5 +292,4 @@ def _handle_callback_for(site_key: str):
     return _handler
 
 
-becekku_callback = _handle_callback_for("becekku")
 lendirqu_callback = _handle_callback_for("lendirqu")

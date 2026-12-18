@@ -6,7 +6,7 @@ KiyoshiBot memiliki sistem akun Premium untuk mengakses seluruh fitur eksklusif.
 Cek daftar lengkap lewat `/premiumbenefit`:
 - Bebas batas kuota download tanpa limit rate-limit (pengguna gratis dibatasi 3 download per 60 detik).
 - Prioritas antrean download dan pemrosesan media yang lebih cepat.
-- Akses penuh ke seluruh explorer konten 18+ (`/nekopoi`, `/simontok`, `/punish`, `/cosxplay`, `/becekku`, `/lendirqu`).
+- Akses penuh ke seluruh explorer konten 18+ (`/nekopoi`, `/simontok`, `/punish`, `/cosxplay`, `/lendirqu`).
 - Akses download media sensitif/dewasa (NSFW) dari X/Twitter dan Reddit (konten normal tetap gratis untuk semua).
 - Akses seluruh domain dewasa premium di downloader (`/dl`).
 - Download resolusi tinggi tanpa batas (video HD/1080p+).

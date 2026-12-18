@@ -60,7 +60,6 @@ BOT_COMMANDS = [
     ("simontok", "Browse, search & download from Simontok"),
     ("punish", "Browse, search & download from PunishWorld"),
     ("cosxplay", "Browse, search & download from CosXplay"),
-    ("becekku", "Browse, search & download from Becekku"),
     ("lendirqu", "Browse, search & download from LendirQu"),
     ("drakorid", "Browse & search Korean dramas"),
     ("vps", "Buy & manage AWS VPS"),
