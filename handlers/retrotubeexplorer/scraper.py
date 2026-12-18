@@ -6,6 +6,7 @@ from urllib.parse import quote_plus, urlsplit
 
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
+from utils import scrapling_browser as _sb
 
 from .constants import HTTP_TIMEOUT, INDEX_TTL, MAX_RESULTS, UA
 from .state import get_categories_cache, get_tags_cache
@@ -49,7 +50,14 @@ def http_get(url: str, referer: str = "") -> str:
         if referer:
             headers["Referer"] = referer
         r = _http().get(url, headers=headers, timeout=HTTP_TIMEOUT)
-        return r.text if r.status_code == 200 else ""
+        if r.status_code == 200:
+            return r.text
+        low = (r.text or "").lower()
+        if r.status_code in (403, 503) and ("just a moment" in low or "challenges.cloudflare.com" in low):
+            html_sb = _sb.fetch_html(url, referer=referer, solve_cloudflare=True, timeout_ms=90000)
+            if html_sb and "just a moment" not in html_sb.lower():
+                return html_sb
+        return ""
     except Exception as e:
         log.warning("Explorer HTTP request failed | url=%s err=%r", url, e)
         return ""

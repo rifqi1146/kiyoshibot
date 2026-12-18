@@ -57,6 +57,7 @@ def _collect_embed_candidates(html_text: str) -> list:
 def _scrape_post(url: str, _depth: int = 0) -> tuple:
     html_text = ""
     last_err = None
+    challenge = False
     for attempt in range(2):
         try:
             r = curl_requests.get(
@@ -69,12 +70,22 @@ def _scrape_post(url: str, _depth: int = 0) -> tuple:
             if r.status_code == 200:
                 html_text = r.text
                 break
+            if r.status_code in (403, 503) and _is_challenge_page(r.text or ""):
+                challenge = True
             _dbg("scrape post non-200 (attempt %s) | %s %s", attempt + 1, url, r.status_code)
         except Exception as e:
             last_err = e
             _dbg("scrape post fetch failed (attempt %s) | %s %r", attempt + 1, url, e)
             if attempt == 0:
                 time.sleep(0.8)
+
+    if not html_text and challenge:
+        try:
+            html_sb = _sb.fetch_html(url, solve_cloudflare=True, timeout_ms=90000)
+            if html_sb and not _is_challenge_page(html_sb):
+                html_text = html_sb
+        except Exception as e:
+            last_err = e
 
     if not html_text:
         raise RuntimeError(f"Failed to fetch post page ({last_err or 'non-200'})")
